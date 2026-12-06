@@ -1,6 +1,6 @@
 [package]
 name = "rust-rdp-client"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive", "env"] }
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 egui_software_backend = { version = "0.0.2", default-features = false, features = ["std", "winit"] }
-wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "gles", "metal"] }
+sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core", "cliprdr", "rdpdr", "rdpsnd", "displaycontrol", "dvc", "svc", "qoi", "qoiz"] }
 ironrdp-cliprdr-native = "0.4.0"
@@ -27,7 +27,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["vulkan", "gles", "metal"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

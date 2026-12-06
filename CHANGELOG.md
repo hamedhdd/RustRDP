@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-06
+
+### Added
+- **TLS Server Certificate Verification (TOFU)** (`src/tls.rs`, `src/connector.rs`, `src/session_window.rs`): computes the server's SubjectPublicKeyInfo SHA-256 fingerprint before sending any CredSSP/NLA credentials, displays a Windows 11 Fluent 2 **Verify server certificate** (or **Server certificate changed** warning) prompt, and persists trusted fingerprints per PC profile in `profiles.json` with a **Forget** button in the PC Editor.
+- **Automatic Reconnect** (`src/session_window.rs`, `src/gui.rs`): detects unexpected network drops on established sessions and automatically retries up to 5 times with exponential backoff (`2s`, `4s`, `8s`, `12s`, `16s`), displaying a live countdown with **Reconnect now** and **Cancel** actions.
+- **`.rdp` File Import & Export** (`src/rdp_file.rs`): supports importing UTF-8 and UTF-16LE Windows `.rdp` files via the **Import .rdp** modal or OS drag-and-drop onto the gallery window, and exporting any PC card to `Documents\RustRDP\<name>.rdp` (excluding passwords).
+- **Display Scaling Toggle & Live Connection Quality HUD**: added **Fit / 1:1** (scrollable native pixels) toggle and live rolling **FPS + codec** telemetry (`1920×1080 · 24 fps · RemoteFX`) in the session window toolbar.
+- **Recent PCs Sorting**: tracks `last_connected_at` timestamps per profile and cycles gallery sorting across **A–Z**, **Z–A**, and **Recent**.
+
+### Changed
+- Trimmed Windows `wgpu` features in `Cargo.toml` to DirectX 12 only (`[target.'cfg(windows)'.dependencies] wgpu = { features = ["dx12"] }`), removing unused Vulkan/OpenGL/Metal drivers and eliminating the `opengl32.dll` PE import (shrinking `RustRDP.exe` from `20.95 MB` to `19.51 MB`).
+
 ## [0.10.0] - 2026-12-06
 
 ### Added

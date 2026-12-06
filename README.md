@@ -4,7 +4,8 @@ A 100% pure-Rust Remote Desktop Protocol (RDP) client (`RustRDP.exe`) powered by
 
 ## Architecture Overview
 
-- **Protocol & Security**: Pure-Rust X.224, MCS, GCC, CredSSP/NLA (`sspi`), TLS (`rustls` via `ironrdp-tls`), and FastPath graphics/input (`ironrdp`).
+- **Protocol & Security**: Pure-Rust X.224, MCS, GCC, CredSSP/NLA (`sspi`), TLS (`rustls` via `ironrdp-tls`) with **Trust-On-First-Use (TOFU) SHA-256 certificate verification** before sending credentials, and FastPath graphics/input (`ironrdp`).
+- **Auto-Reconnect & `.rdp` Interoperability**: Automatic exponential-backoff reconnect on network drops, live FPS/codec HUD, **Fit / 1:1** scrollable scaling, Recent PCs sorting, and UTF-8 / UTF-16LE `.rdp` file import (including drag-and-drop) & export.
 - **Async Transport**: Single-threaded `tokio::task::LocalSet` runtime driving `TokioFramed<TlsStream<TcpStream>>` cleanly alongside the `eframe` GUI thread.
 - **Windows 11 Fluent 2 Gallery & Separate RDP Windows**: Authentic Windows 11 Dark theme (`Segoe UI` + `Cascadia Mono` system fonts, dark native titlebars, Fluent 2 Mica/Layer surfaces, `#60CDFF` accent, Pivot tabs). Each RDP session opens in its own independent native OS window (`show_viewport_immediate`) while the main Devices gallery stays open and supports multiple concurrent sessions, live `Connected` card badges, search, sorting, favorites, and passwordless `profiles.json` persistence.
 - **Multi-Monitor & Non-Disruptive Borderless Fullscreen**: Enumerates all physical displays via Win32 `EnumDisplayMonitors`, supports Single / All monitors / Selected monitors with MS-RDPEDISP `DisplayControlMonitorLayout`, and uses borderless windowed fullscreen (`Decorations(false)` + virtual desktop bounds) so switching fullscreen never disturbs other open Windows RDP (`mstsc`) windows.

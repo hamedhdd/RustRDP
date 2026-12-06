@@ -23,6 +23,7 @@ rust-rdp-client/
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
+    ├── rdp_file.rs     # Standard Windows .rdp file importer (UTF-8 & UTF-16LE) and exporter
     ├── clipboard.rs    # NativeClipboardHost wrapping ironrdp-cliprdr-native WinClipboard
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
     ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels

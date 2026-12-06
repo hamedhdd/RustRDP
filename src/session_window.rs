@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
@@ -10,27 +12,61 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::artwork::load_app_icon;
+use crate::config::RdpConfig;
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
 use crate::session::SessionCommand;
 use crate::theme::{
-    ACCENT, ACCENT_TEXT, CARD_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG,
-    LIVE_GREEN, MICA_RAIL, STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT, ACCENT_TEXT, CARD_BG, CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT,
+    LAYER_BG, LIVE_GREEN, MICA_RAIL, STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
+
+const MAX_RECONNECT_ATTEMPTS: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScalingMode {
+    #[default]
+    Fit,
+    OneToOne,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionWindowStatus {
     Connecting,
     Connected,
+    CertificatePrompt {
+        expected_fingerprint: Option<String>,
+        actual_fingerprint: String,
+    },
+    Reconnecting {
+        attempt: u8,
+        max_attempts: u8,
+        last_error: String,
+        retry_at: Instant,
+    },
     Failed(String),
 }
 
 #[derive(Debug)]
 pub enum SessionEvent {
     Connected,
+    CertificateUntrusted {
+        expected_fingerprint: Option<String>,
+        actual_fingerprint: String,
+    },
     Disconnected(Option<String>),
+}
+
+/// Outcome returned by `ActiveSessionWindow::render_viewport` so the parent
+/// `RdpClientApp` can close, trust a server certificate, or trigger an in-place reconnect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionViewportOutcome {
+    KeepOpen,
+    Close,
+    TrustCertificate(String),
+    ReconnectNow,
 }
 
 /// Independent native OS window hosting a single active RDP session.
@@ -51,6 +87,10 @@ pub struct ActiveSessionWindow {
     pub target_monitors: Vec<MonitorInfo>,
     pub target_bounds: Option<VirtualDesktopBounds>,
     pub start_fullscreen: bool,
+    /// In-memory session config kept solely for automatic reconnect / post-certificate-trust retry.
+    /// Never written to disk.
+    pub session_config: RdpConfig,
+    pub codec_label: String,
 
     rdp_texture: Option<TextureHandle>,
     upload_scratch: Vec<u8>,
@@ -58,10 +98,14 @@ pub struct ActiveSessionWindow {
     prev_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u16, u16)>,
     is_fullscreen: bool,
+    scaling_mode: ScalingMode,
     saved_window_rect: Option<(Pos2, Vec2)>,
     fullscreen_bar_pinned: bool,
     fullscreen_bar_visible: bool,
     pending_fullscreen_apply: bool,
+    was_ever_connected: bool,
+    reconnect_attempt: u8,
+    frame_timestamps: VecDeque<Instant>,
 }
 
 impl ActiveSessionWindow {
@@ -77,11 +121,17 @@ impl ActiveSessionWindow {
         target_monitors: Vec<MonitorInfo>,
         target_bounds: Option<VirtualDesktopBounds>,
         start_fullscreen: bool,
+        session_config: RdpConfig,
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         framebuffer: Arc<SharedFramebuffer>,
         event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     ) -> Self {
         let viewport_id = ViewportId::from_hash_of(("rdp_session_window", session_seq));
+        let codec_label = if session_config.experience.remotefx {
+            "RemoteFX".to_owned()
+        } else {
+            "Bitmap".to_owned()
+        };
         Self {
             profile_id,
             viewport_id,
@@ -97,17 +147,36 @@ impl ActiveSessionWindow {
             target_monitors,
             target_bounds,
             start_fullscreen,
+            session_config,
+            codec_label,
             rdp_texture: None,
             upload_scratch: Vec::new(),
             translator: InputTranslator::default(),
             prev_modifiers: egui::Modifiers::NONE,
             last_pointer_sent: None,
             is_fullscreen: false,
+            scaling_mode: ScalingMode::Fit,
             saved_window_rect: None,
             fullscreen_bar_pinned: false,
             fullscreen_bar_visible: true,
             pending_fullscreen_apply: false,
+            was_ever_connected: false,
+            reconnect_attempt: 0,
+            frame_timestamps: VecDeque::with_capacity(120),
         }
+    }
+
+    /// Replaces the session channels and framebuffer when reconnecting in-place.
+    pub fn attach_reconnection(
+        &mut self,
+        cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+        framebuffer: Arc<SharedFramebuffer>,
+        event_rx: mpsc::UnboundedReceiver<SessionEvent>,
+    ) {
+        self.cmd_tx = cmd_tx;
+        self.framebuffer = framebuffer;
+        self.event_rx = event_rx;
+        self.status = SessionWindowStatus::Connecting;
     }
 
     pub fn focus(&self, root_ctx: &egui::Context) {
@@ -120,13 +189,38 @@ impl ActiveSessionWindow {
             match ev {
                 SessionEvent::Connected => {
                     self.status = SessionWindowStatus::Connected;
-                    if self.start_fullscreen {
+                    self.was_ever_connected = true;
+                    self.reconnect_attempt = 0;
+                    if self.start_fullscreen && !self.is_fullscreen {
                         self.pending_fullscreen_apply = true;
                     }
                 }
+                SessionEvent::CertificateUntrusted {
+                    expected_fingerprint,
+                    actual_fingerprint,
+                } => {
+                    self.status = SessionWindowStatus::CertificatePrompt {
+                        expected_fingerprint,
+                        actual_fingerprint,
+                    };
+                }
                 SessionEvent::Disconnected(maybe_err) => match maybe_err {
                     Some(err) => {
-                        self.status = SessionWindowStatus::Failed(err);
+                        if self.was_ever_connected && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
+                        {
+                            self.reconnect_attempt += 1;
+                            const BACKOFF_SECS: [u64; 5] = [2, 4, 8, 12, 16];
+                            let delay_secs = BACKOFF_SECS
+                                [(self.reconnect_attempt.saturating_sub(1) as usize).min(4)];
+                            self.status = SessionWindowStatus::Reconnecting {
+                                attempt: self.reconnect_attempt,
+                                max_attempts: MAX_RECONNECT_ATTEMPTS,
+                                last_error: err,
+                                retry_at: Instant::now() + Duration::from_secs(delay_secs),
+                            };
+                        } else {
+                            self.status = SessionWindowStatus::Failed(err);
+                        }
                     }
                     None => {
                         // Clean remote logoff/disconnect closes the session window
@@ -138,18 +232,26 @@ impl ActiveSessionWindow {
         true
     }
 
-    /// Renders this RDP session in its own separate native OS window.
-    /// Returns `false` if the user closed or disconnected the window.
-    pub fn render_viewport(&mut self, root_ctx: &egui::Context) -> bool {
+    /// Returns the live rolling frame-update rate over the past 1 second.
+    fn current_fps(&mut self) -> usize {
+        let cutoff = Instant::now() - Duration::from_secs(1);
+        while self.frame_timestamps.front().is_some_and(|t| *t < cutoff) {
+            self.frame_timestamps.pop_front();
+        }
+        self.frame_timestamps.len()
+    }
+
+    /// Renders this RDP session in its own separate native OS window (or embedded window in CPU mode).
+    pub fn render_viewport(&mut self, root_ctx: &egui::Context) -> SessionViewportOutcome {
         let ppp = root_ctx.pixels_per_point().max(1.0);
         let builder = self.build_viewport_builder(ppp);
-        let mut keep_open = true;
+        let mut outcome = SessionViewportOutcome::KeepOpen;
 
         root_ctx.show_viewport_immediate(self.viewport_id, builder, |ctx, class| {
             let embedded = class == egui::ViewportClass::Embedded;
             if !embedded && ctx.input(|i| i.viewport().close_requested()) {
                 info!(addr = %self.active_addr, "RDP session window closed by user");
-                keep_open = false;
+                outcome = SessionViewportOutcome::Close;
                 return;
             }
 
@@ -159,27 +261,71 @@ impl ActiveSessionWindow {
             }
 
             if embedded {
-                self.render_embedded_session(ctx, &mut keep_open);
+                self.render_embedded_session(ctx, &mut outcome);
                 return;
             }
 
             match self.status.clone() {
                 SessionWindowStatus::Connecting => {
+                    let mut keep_open = true;
                     self.render_connecting_screen(ctx, &mut keep_open);
+                    if !keep_open {
+                        outcome = SessionViewportOutcome::Close;
+                    }
+                }
+                SessionWindowStatus::CertificatePrompt {
+                    expected_fingerprint,
+                    actual_fingerprint,
+                } => {
+                    if self.is_fullscreen {
+                        self.set_borderless_fullscreen(ctx, false);
+                    }
+                    self.render_certificate_screen(
+                        ctx,
+                        expected_fingerprint.as_deref(),
+                        &actual_fingerprint,
+                        &mut outcome,
+                    );
+                }
+                SessionWindowStatus::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    last_error,
+                    retry_at,
+                } => {
+                    if self.is_fullscreen {
+                        self.set_borderless_fullscreen(ctx, false);
+                    }
+                    self.render_reconnecting_screen(
+                        ctx,
+                        attempt,
+                        max_attempts,
+                        &last_error,
+                        retry_at,
+                        &mut outcome,
+                    );
                 }
                 SessionWindowStatus::Failed(err) => {
                     if self.is_fullscreen {
                         self.set_borderless_fullscreen(ctx, false);
                     }
+                    let mut keep_open = true;
                     self.render_error_screen(ctx, &err, &mut keep_open);
+                    if !keep_open {
+                        outcome = SessionViewportOutcome::Close;
+                    }
                 }
                 SessionWindowStatus::Connected => {
+                    let mut keep_open = true;
                     self.render_active_desktop(ctx, &mut keep_open);
+                    if !keep_open {
+                        outcome = SessionViewportOutcome::Close;
+                    }
                 }
             }
         });
 
-        keep_open
+        outcome
     }
 
     fn build_viewport_builder(&self, ppp: f32) -> ViewportBuilder {
@@ -358,26 +504,322 @@ impl ActiveSessionWindow {
         });
     }
 
+    fn render_certificate_screen(
+        &self,
+        ctx: &egui::Context,
+        expected_fp: Option<&str>,
+        actual_fp: &str,
+        outcome: &mut SessionViewportOutcome,
+    ) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |ui| {
+                self.render_certificate_card(ui, expected_fp, actual_fp, outcome);
+            });
+    }
+
+    fn render_certificate_card(
+        &self,
+        ui: &mut egui::Ui,
+        expected_fp: Option<&str>,
+        actual_fp: &str,
+        outcome: &mut SessionViewportOutcome,
+    ) {
+        let cert_changed = expected_fp.is_some();
+        ui.centered_and_justified(|ui| {
+            egui::Frame::new()
+                .fill(CARD_BG)
+                .stroke(Stroke::new(
+                    1.0,
+                    if cert_changed {
+                        ERR_BORDER
+                    } else {
+                        STROKE_CONTROL
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.label(
+                        RichText::new(if cert_changed {
+                            "Server certificate changed"
+                        } else {
+                            "Verify server certificate"
+                        })
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if cert_changed {
+                            format!(
+                                "The TLS certificate presented by {} does not match the previously trusted fingerprint. Only continue if the server certificate was intentionally renewed.",
+                                self.active_addr
+                            )
+                        } else {
+                            format!(
+                                "First connection to {}. Confirm this server's SHA-256 certificate fingerprint before sending your credentials.",
+                                self.active_addr
+                            )
+                        })
+                        .size(12.5)
+                        .color(if cert_changed { ERR_TEXT } else { TEXT_SECONDARY }),
+                    );
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(if cert_changed { ERR_BG } else { CONTROL_BG })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if cert_changed {
+                                ERR_BORDER
+                            } else {
+                                STROKE_CONTROL
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("SHA-256 fingerprint")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(actual_fp)
+                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if let Some(prev) = expected_fp {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Previously trusted")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(prev)
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+                        });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let trust_btn = egui::Button::new(
+                            RichText::new("Trust and connect")
+                                .size(13.0)
+                                .color(ACCENT_TEXT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(144.0, 32.0));
+                        if ui.add(trust_btn).clicked() {
+                            *outcome =
+                                SessionViewportOutcome::TrustCertificate(actual_fp.to_owned());
+                        }
+                        if ui
+                            .add_sized([92.0, 32.0], egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            *outcome = SessionViewportOutcome::Close;
+                        }
+                    });
+                });
+        });
+    }
+
+    fn render_reconnecting_screen(
+        &self,
+        ctx: &egui::Context,
+        attempt: u8,
+        max_attempts: u8,
+        last_error: &str,
+        retry_at: Instant,
+        outcome: &mut SessionViewportOutcome,
+    ) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |ui| {
+                self.render_reconnecting_card(
+                    ctx,
+                    ui,
+                    attempt,
+                    max_attempts,
+                    last_error,
+                    retry_at,
+                    outcome,
+                );
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_reconnecting_card(
+        &self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        attempt: u8,
+        max_attempts: u8,
+        last_error: &str,
+        retry_at: Instant,
+        outcome: &mut SessionViewportOutcome,
+    ) {
+        let now = Instant::now();
+        if now >= retry_at {
+            *outcome = SessionViewportOutcome::ReconnectNow;
+            return;
+        }
+        let secs_left = retry_at.saturating_duration_since(now).as_secs() + 1;
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        ui.centered_and_justified(|ui| {
+            egui::Frame::new()
+                .fill(CARD_BG)
+                .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("Reconnecting to {}", self.active_addr))
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Attempt {attempt} of {max_attempts} · retrying in {secs_left}s"
+                            ))
+                            .font(FontId::new(12.5, FontFamily::Monospace))
+                            .color(ACCENT),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(last_error)
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            let retry_btn = egui::Button::new(
+                                RichText::new("Reconnect now")
+                                    .size(13.0)
+                                    .color(ACCENT_TEXT),
+                            )
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(egui::vec2(126.0, 32.0));
+                            if ui.add(retry_btn).clicked() {
+                                *outcome = SessionViewportOutcome::ReconnectNow;
+                            }
+                            if ui
+                                .add_sized([88.0, 32.0], egui::Button::new("Cancel"))
+                                .clicked()
+                            {
+                                *outcome = SessionViewportOutcome::Close;
+                            }
+                        });
+                    });
+                });
+        });
+    }
+
     /// Renders the session when running inside single-window embedded viewport mode
     /// (used automatically by the pure-Rust CPU GDI software fallback in GPU-less RDP sessions).
-    fn render_embedded_session(&mut self, ctx: &egui::Context, keep_open: &mut bool) {
+    fn render_embedded_session(&mut self, ctx: &egui::Context, outcome: &mut SessionViewportOutcome) {
         match self.status.clone() {
             SessionWindowStatus::Connecting => {
+                let mut open = true;
                 egui::Window::new(&self.title)
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
-                    .open(keep_open)
+                    .open(&mut open)
                     .collapsible(false)
                     .resizable(true)
                     .default_size(Vec2::new(480.0, 260.0))
                     .show(ctx, |ui| {
-                        self.render_connecting_card(ui, &mut true);
+                        let mut keep = true;
+                        self.render_connecting_card(ui, &mut keep);
+                        if !keep {
+                            *outcome = SessionViewportOutcome::Close;
+                        }
                     });
+                if !open {
+                    *outcome = SessionViewportOutcome::Close;
+                }
+            }
+            SessionWindowStatus::CertificatePrompt {
+                expected_fingerprint,
+                actual_fingerprint,
+            } => {
+                if self.is_fullscreen {
+                    self.set_borderless_fullscreen(ctx, false);
+                }
+                let mut open = true;
+                egui::Window::new(&self.title)
+                    .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size(Vec2::new(540.0, 340.0))
+                    .show(ctx, |ui| {
+                        self.render_certificate_card(
+                            ui,
+                            expected_fingerprint.as_deref(),
+                            &actual_fingerprint,
+                            outcome,
+                        );
+                    });
+                if !open && *outcome == SessionViewportOutcome::KeepOpen {
+                    *outcome = SessionViewportOutcome::Close;
+                }
+            }
+            SessionWindowStatus::Reconnecting {
+                attempt,
+                max_attempts,
+                last_error,
+                retry_at,
+            } => {
+                if self.is_fullscreen {
+                    self.set_borderless_fullscreen(ctx, false);
+                }
+                let mut open = true;
+                egui::Window::new(&self.title)
+                    .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_size(Vec2::new(480.0, 280.0))
+                    .show(ctx, |ui| {
+                        self.render_reconnecting_card(
+                            ctx,
+                            ui,
+                            attempt,
+                            max_attempts,
+                            &last_error,
+                            retry_at,
+                            outcome,
+                        );
+                    });
+                if !open && *outcome == SessionViewportOutcome::KeepOpen {
+                    *outcome = SessionViewportOutcome::Close;
+                }
             }
             SessionWindowStatus::Failed(err) => {
                 if self.is_fullscreen {
                     self.set_borderless_fullscreen(ctx, false);
                 }
-                let mut still_open = *keep_open;
+                let mut still_open = true;
+                let mut keep = true;
                 egui::Window::new(&self.title)
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut still_open)
@@ -385,10 +827,10 @@ impl ActiveSessionWindow {
                     .resizable(true)
                     .default_size(Vec2::new(500.0, 280.0))
                     .show(ctx, |ui| {
-                        self.render_error_card(ui, &err, keep_open);
+                        self.render_error_card(ui, &err, &mut keep);
                     });
-                if !still_open {
-                    *keep_open = false;
+                if !still_open || !keep {
+                    *outcome = SessionViewportOutcome::Close;
                 }
             }
             SessionWindowStatus::Connected => {
@@ -425,7 +867,7 @@ impl ActiveSessionWindow {
                             });
                         });
                 } else {
-                    let mut window_open = *keep_open;
+                    let mut window_open = true;
                     egui::Window::new(&self.title)
                         .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                         .open(&mut window_open)
@@ -470,18 +912,19 @@ impl ActiveSessionWindow {
                     if self.is_fullscreen {
                         self.set_borderless_fullscreen(ctx, false);
                     }
-                    *keep_open = false;
+                    *outcome = SessionViewportOutcome::Close;
                 }
             }
         }
     }
 
     fn render_session_toolbar_row(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         toggle_fullscreen: &mut bool,
         should_disconnect: &mut bool,
     ) {
+        let fps = self.current_fps();
         ui.horizontal_centered(|ui| {
             let (dot_r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot_r.center(), 4.0, LIVE_GREEN);
@@ -492,9 +935,12 @@ impl ActiveSessionWindow {
                     .color(TEXT_PRIMARY),
             );
             ui.label(
-                RichText::new(format!("{}×{}", self.desktop_width, self.desktop_height))
-                    .font(FontId::new(12.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                RichText::new(format!(
+                    "{}×{}  ·  {} fps  ·  {}",
+                    self.desktop_width, self.desktop_height, fps, self.codec_label
+                ))
+                .font(FontId::new(11.5, FontFamily::Monospace))
+                .color(TEXT_MUTED),
             );
             if self.target_monitors.len() > 1 {
                 ui.label(
@@ -526,6 +972,24 @@ impl ActiveSessionWindow {
                 {
                     *toggle_fullscreen = true;
                 }
+
+                let scale_label = match self.scaling_mode {
+                    ScalingMode::Fit => "Fit",
+                    ScalingMode::OneToOne => "1:1",
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(scale_label).size(12.0))
+                            .corner_radius(CornerRadius::same(4)),
+                    )
+                    .on_hover_text("Toggle between fit-to-window scaling and native 1:1 scrollable pixels")
+                    .clicked()
+                {
+                    self.scaling_mode = match self.scaling_mode {
+                        ScalingMode::Fit => ScalingMode::OneToOne,
+                        ScalingMode::OneToOne => ScalingMode::Fit,
+                    };
+                }
             });
         });
     }
@@ -534,6 +998,7 @@ impl ActiveSessionWindow {
         // Upload at most ONE coalesced dirty-rect or full frame per VSync (zero allocations after warmup)
         match self.framebuffer.take_pending_upload(&mut self.upload_scratch) {
             PendingGpuUpload::Full { width, height } => {
+                self.frame_timestamps.push_back(Instant::now());
                 self.desktop_width = width;
                 self.desktop_height = height;
                 let image = ColorImage::from_rgba_unmultiplied(
@@ -553,6 +1018,7 @@ impl ActiveSessionWindow {
             }
             PendingGpuUpload::Partial(rect) => {
                 if let Some(tex) = self.rdp_texture.as_mut() {
+                    self.frame_timestamps.push_back(Instant::now());
                     let patch = ColorImage::from_rgba_unmultiplied(
                         [rect.width, rect.height],
                         &self.upload_scratch,
@@ -601,24 +1067,54 @@ impl ActiveSessionWindow {
             return;
         };
 
+        let tex_id = tex.id();
         let tex_size = tex.size_vec2();
-        let avail = ui.available_size();
-        let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
-        let draw_size = tex_size * scale;
+        let one_to_one = !self.is_fullscreen && self.scaling_mode == ScalingMode::OneToOne;
 
-        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        let image_rect = Rect::from_center_size(rect.center(), draw_size);
+        let (image_rect, has_focus) = if one_to_one {
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let native_pts = tex_size / ppp;
+            let mut out_rect = Rect::NOTHING;
+            let mut out_focus = false;
+            egui::ScrollArea::both()
+                .id_salt(("rdp_scroll", self.viewport_id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(native_pts, Sense::click_and_drag());
+                    ui.painter().image(
+                        tex_id,
+                        rect,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if response.clicked() || response.hovered() {
+                        response.request_focus();
+                    }
+                    out_rect = rect;
+                    out_focus = response.has_focus();
+                });
+            (out_rect, out_focus)
+        } else {
+            let avail = ui.available_size();
+            let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
+            let draw_size = tex_size * scale;
 
-        ui.painter().image(
-            tex.id(),
-            image_rect,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+            let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+            let image_rect = Rect::from_center_size(rect.center(), draw_size);
 
-        if response.clicked() || response.hovered() {
-            response.request_focus();
-        }
+            ui.painter().image(
+                tex_id,
+                image_rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            if response.clicked() || response.hovered() {
+                response.request_focus();
+            }
+            (image_rect, response.has_focus())
+        };
 
         if self.is_fullscreen {
             let (hovered, bar_disc, bar_win) = self.render_fullscreen_bar(ctx);
@@ -632,13 +1128,7 @@ impl ActiveSessionWindow {
         }
 
         if !pointer_over_fs_bar {
-            self.forward_input_events(
-                ctx,
-                image_rect,
-                tex_size,
-                response.has_focus(),
-                toggle_fs_shortcut,
-            );
+            self.forward_input_events(ctx, image_rect, tex_size, has_focus, toggle_fs_shortcut);
         }
     }
 

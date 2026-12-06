@@ -78,6 +78,12 @@ pub struct PcProfile {
     pub experience: ExperienceConfig,
     #[serde(default)]
     pub resources: LocalResourcesConfig,
+    /// Trust-on-first-use (TOFU) SHA-256 fingerprint of the remote server's TLS certificate.
+    #[serde(default)]
+    pub trusted_cert_fingerprint: Option<String>,
+    /// Unix epoch timestamp (seconds) of the last successful connection, for Recent sorting.
+    #[serde(default)]
+    pub last_connected_at: Option<u64>,
 }
 
 impl PcProfile {
@@ -106,6 +112,8 @@ impl PcProfile {
             bandwidth: BandwidthPreset::BroadbandHigh,
             experience: BandwidthPreset::BroadbandHigh.experience_defaults(),
             resources: LocalResourcesConfig::default(),
+            trusted_cert_fingerprint: None,
+            last_connected_at: None,
         }
     }
 
@@ -127,6 +135,33 @@ impl PcProfile {
     }
 }
 
+/// Gallery sort ordering for saved remote PCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Recent,
+}
+
+impl SortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "A–Z",
+            Self::NameDesc => "Z–A",
+            Self::Recent => "Recent",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::Recent,
+            Self::Recent => Self::NameAsc,
+        }
+    }
+}
+
 /// Persisted gallery of saved remote PCs and UI view preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileStore {
@@ -134,6 +169,8 @@ pub struct ProfileStore {
     pub profiles: Vec<PcProfile>,
     #[serde(default = "default_true")]
     pub sort_asc: bool,
+    #[serde(default)]
+    pub sort_mode: SortMode,
     #[serde(default = "default_true")]
     pub grid_view: bool,
 }
@@ -143,6 +180,7 @@ impl Default for ProfileStore {
         Self {
             profiles: Vec::new(),
             sort_asc: true,
+            sort_mode: SortMode::NameAsc,
             grid_view: true,
         }
     }
@@ -261,6 +299,7 @@ mod tests {
         let store = ProfileStore {
             profiles: vec![pc],
             sort_asc: true,
+            sort_mode: SortMode::NameAsc,
             grid_view: true,
         };
 

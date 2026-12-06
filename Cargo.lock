@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "rust-rdp-client"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "clap",
  "eframe",
@@ -4141,6 +4141,7 @@ dependencies = [
  "ironrdp-tokio",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

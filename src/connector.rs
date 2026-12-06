@@ -19,9 +19,9 @@ use tracing::info;
 
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
-use crate::error::Result;
+use crate::error::{RdpClientError, Result};
 use crate::network::DirectNetworkClient;
-use crate::tls::{upgrade_to_tls, RdpTlsStream};
+use crate::tls::{fingerprint_matches, upgrade_to_tls, RdpTlsStream};
 
 /// Connected RDP session transport and negotiated connection metadata.
 pub struct ConnectedSession {
@@ -91,9 +91,15 @@ fn current_platform() -> MajorPlatformType {
 
 /// Establishes a pure-Rust TCP + X.224 + TLS + CredSSP/NLA + MCS/Capabilities RDP connection
 /// with optional virtual channels (Clipboard, Local Drive, Audio, Dynamic Display Resize).
+///
+/// When `verify_cert` is `true`, verifies the server's leaf certificate SHA-256 fingerprint
+/// against `trusted_fingerprint` BEFORE transmitting any CredSSP/NLA credentials, returning
+/// `RdpClientError::UntrustedCertificate` so the UI can display a Trust-On-First-Use prompt.
 pub async fn connect_rdp(
     cfg: &RdpConfig,
     clipboard_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
+    trusted_fingerprint: Option<&str>,
+    verify_cert: bool,
 ) -> Result<ConnectedSession> {
     let addr = cfg.socket_addr();
     info!(%addr, "connecting TCP socket to RDP server");
@@ -157,9 +163,24 @@ pub async fn connect_rdp(
     // Phase 1: X.224 Connection Request / Confirm
     let should_upgrade = connect_begin(&mut framed, &mut connector).await?;
 
-    // Phase 2: Pure-Rust TLS Upgrade (rustls)
+    // Phase 2: Pure-Rust TLS Upgrade (rustls) + Server Certificate Verification (TOFU)
     let (tcp_stream, leftover) = framed.into_inner();
     let tls_result = upgrade_to_tls(tcp_stream, &cfg.host).await?;
+
+    if verify_cert {
+        let actual = &tls_result.cert_info.sha256_fingerprint;
+        let is_trusted = trusted_fingerprint
+            .map(|expected| fingerprint_matches(expected, actual))
+            .unwrap_or(false);
+        if !is_trusted {
+            return Err(RdpClientError::UntrustedCertificate {
+                host: cfg.socket_addr(),
+                expected_fingerprint: trusted_fingerprint.map(str::to_owned),
+                actual_fingerprint: actual.clone(),
+            });
+        }
+    }
+
     let mut tls_framed = TokioFramed::new_with_leftover(tls_result.stream, leftover);
 
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);

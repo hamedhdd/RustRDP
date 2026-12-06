@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
     Stroke, StrokeKind, TextureHandle,
@@ -12,14 +15,17 @@ use crate::artwork::{
 use crate::clipboard::NativeClipboardHost;
 use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
 use crate::connector::connect_rdp;
-use crate::error::Result;
+use crate::error::{RdpClientError, Result};
 use crate::monitors::{
     combined_bounds, enumerate_monitors, resolve_selected_monitors, MonitorInfo, MonitorMode,
 };
+use crate::rdp_file;
 use crate::renderer::{SharedFramebuffer, SharedFramebufferSink};
 use crate::session::run_active_session;
-use crate::session_window::{ActiveSessionWindow, SessionEvent, SessionWindowStatus};
-use crate::storage::{self, PcProfile, ProfileStore};
+use crate::session_window::{
+    ActiveSessionWindow, SessionEvent, SessionViewportOutcome, SessionWindowStatus,
+};
+use crate::storage::{self, PcProfile, ProfileStore, SortMode};
 use crate::theme::{
     configure_windows11_theme, ACCENT, ACCENT_TEXT, CARD_BG, CARD_FOOTER, CARD_FOOTER_HOVER,
     CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG, LIVE_GREEN, MICA_RAIL,
@@ -145,7 +151,9 @@ pub struct RdpClientApp {
     remote_pcs_expanded: bool,
     editor: Option<PcEditorState>,
     connect_prompt: Option<ConnectPrompt>,
+    rdp_import_path: Option<String>,
     banner_error: Option<String>,
+    banner_notice: Option<String>,
 
     next_session_seq: u64,
     sessions: Vec<ActiveSessionWindow>,
@@ -199,7 +207,9 @@ impl RdpClientApp {
             remote_pcs_expanded: true,
             editor: None,
             connect_prompt: None,
+            rdp_import_path: None,
             banner_error: None,
+            banner_notice: None,
             next_session_seq: 1,
             sessions: Vec::new(),
             card_texture: None,
@@ -233,10 +243,21 @@ impl RdpClientApp {
                 (profile.width, profile.height)
             };
 
-        if let Some(existing) = self.store.profiles.iter_mut().find(|p| p.id == profile.id) {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let trusted_fingerprint = if let Some(existing) =
+            self.store.profiles.iter_mut().find(|p| p.id == profile.id)
+        {
             existing.username = profile.username.clone();
+            existing.last_connected_at = Some(now_secs);
+            let fp = existing.trusted_cert_fingerprint.clone();
             storage::save_profiles(&self.store);
-        }
+            fp
+        } else {
+            profile.trusted_cert_fingerprint.clone()
+        };
 
         let cfg = match RdpConfig::build(
             &profile.host,
@@ -267,6 +288,51 @@ impl RdpClientApp {
         let start_fullscreen = profile.start_fullscreen || target_monitors.len() > 1;
         let display_title = profile.display_title();
 
+        let seq = self.next_session_seq;
+        self.next_session_seq += 1;
+
+        let placeholder_fb = SharedFramebuffer::new();
+        let (placeholder_cmd_tx, _placeholder_cmd_rx) = mpsc::unbounded_channel();
+        let (_placeholder_ev_tx, placeholder_ev_rx) = mpsc::unbounded_channel();
+
+        let mut session_window = ActiveSessionWindow::new(
+            seq,
+            profile.id.clone(),
+            display_title,
+            active_addr,
+            desktop_width,
+            desktop_height,
+            dynamic_resize,
+            target_monitors,
+            target_bounds,
+            start_fullscreen,
+            cfg,
+            placeholder_cmd_tx,
+            placeholder_fb,
+            placeholder_ev_rx,
+        );
+
+        match self.spawn_session_worker(ctx, &mut session_window, trusted_fingerprint, seq) {
+            Ok(()) => {
+                self.connect_prompt = None;
+                self.editor = None;
+                self.banner_error = None;
+                self.sessions.push(session_window);
+            }
+            Err(e) => {
+                self.banner_error = Some(format!("failed to start RDP session thread: {e}"));
+            }
+        }
+    }
+
+    fn spawn_session_worker(
+        &mut self,
+        ctx: &egui::Context,
+        session_window: &mut ActiveSessionWindow,
+        trusted_fingerprint: Option<String>,
+        worker_seq: u64,
+    ) -> std::io::Result<()> {
+        let cfg = session_window.session_config.clone();
         let framebuffer = SharedFramebuffer::new();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
@@ -278,31 +344,13 @@ impl RdpClientApp {
             None
         };
 
-        let seq = self.next_session_seq;
-        self.next_session_seq += 1;
-
-        let session_window = ActiveSessionWindow::new(
-            seq,
-            profile.id.clone(),
-            display_title,
-            active_addr,
-            desktop_width,
-            desktop_height,
-            dynamic_resize,
-            target_monitors,
-            target_bounds,
-            start_fullscreen,
-            cmd_tx,
-            framebuffer.clone(),
-            event_rx,
-        );
+        session_window.attach_reconnection(cmd_tx, framebuffer.clone(), event_rx);
         let child_viewport_id = session_window.viewport_id;
-
         let repaint_ctx = ctx.clone();
         let event_ctx = ctx.clone();
 
-        let spawn_res = std::thread::Builder::new()
-            .name(format!("rdp-session-{seq}"))
+        std::thread::Builder::new()
+            .name(format!("rdp-session-{worker_seq}"))
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -321,7 +369,13 @@ impl RdpClientApp {
                 let inner_event_ctx = event_ctx.clone();
                 let local = tokio::task::LocalSet::new();
                 let result = local.block_on(&rt, async move {
-                    let connected = connect_rdp(&cfg, clipboard_factory).await?;
+                    let connected = connect_rdp(
+                        &cfg,
+                        clipboard_factory,
+                        trusted_fingerprint.as_deref(),
+                        true,
+                    )
+                    .await?;
                     let _ = inner_event_tx.send(SessionEvent::Connected);
                     inner_event_ctx.request_repaint_of(child_viewport_id);
                     inner_event_ctx.request_repaint();
@@ -341,6 +395,16 @@ impl RdpClientApp {
                     Ok(()) => {
                         let _ = event_tx.send(SessionEvent::Disconnected(None));
                     }
+                    Err(RdpClientError::UntrustedCertificate {
+                        expected_fingerprint,
+                        actual_fingerprint,
+                        ..
+                    }) => {
+                        let _ = event_tx.send(SessionEvent::CertificateUntrusted {
+                            expected_fingerprint,
+                            actual_fingerprint,
+                        });
+                    }
                     Err(e) => {
                         error!(error = %e, "RDP session failed");
                         let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
@@ -348,17 +412,49 @@ impl RdpClientApp {
                 }
                 event_ctx.request_repaint_of(child_viewport_id);
                 event_ctx.request_repaint();
-            });
+            })?;
+        Ok(())
+    }
 
-        match spawn_res {
-            Ok(_) => {
-                self.connect_prompt = None;
-                self.editor = None;
+    fn import_rdp_from_path(&mut self, path: &std::path::Path) {
+        match rdp_file::import_rdp_file(path) {
+            Ok(profile) => {
+                let title = profile.display_title();
+                self.store.profiles.push(profile);
+                storage::save_profiles(&self.store);
                 self.banner_error = None;
-                self.sessions.push(session_window);
+                self.banner_notice = Some(format!("Imported \"{title}\" from {}", path.display()));
             }
-            Err(e) => {
-                self.banner_error = Some(format!("failed to start RDP session thread: {e}"));
+            Err(err) => {
+                self.banner_error = Some(format!("Could not import .rdp file: {err}"));
+            }
+        }
+    }
+
+    fn export_profile_to_rdp(&mut self, profile: &PcProfile) {
+        let base_dir = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .map(|p| p.join("Documents").join("RustRDP"))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let safe_name: String = profile
+            .display_title()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let file_path = base_dir.join(format!("{safe_name}.rdp"));
+        match rdp_file::export_rdp_file(profile, &file_path) {
+            Ok(()) => {
+                self.banner_error = None;
+                self.banner_notice = Some(format!("Exported .rdp to {}", file_path.display()));
+            }
+            Err(err) => {
+                self.banner_error = Some(format!("Could not export .rdp file: {err}"));
             }
         }
     }
@@ -620,7 +716,7 @@ impl RdpClientApp {
                     Stroke::new(1.0, STROKE_CONTROL),
                 );
 
-                let sort_label = if self.store.sort_asc { "A-Z v" } else { "Z-A ^" };
+                let sort_label = format!("{} v", self.store.sort_mode.label());
                 if ui
                     .add(
                         egui::Button::new(
@@ -629,13 +725,49 @@ impl RdpClientApp {
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE),
                     )
+                    .on_hover_text("Cycle sort order: A–Z, Z–A, Recent")
                     .clicked()
                 {
-                    self.store.sort_asc = !self.store.sort_asc;
+                    self.store.sort_mode = self.store.sort_mode.next();
                     storage::save_profiles(&self.store);
+                }
+
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Import .rdp").size(12.0).color(TEXT_SECONDARY),
+                        )
+                        .fill(CONTROL_BG)
+                        .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .on_hover_text("Import a Windows .rdp file (or drag and drop .rdp files anywhere on this window)")
+                    .clicked()
+                {
+                    self.rdp_import_path = Some(String::new());
                 }
             });
         });
+
+        if let Some(notice) = self.banner_notice.clone() {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(96, 205, 255, 22))
+                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 205, 255, 90)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(notice).size(12.5).color(TEXT_PRIMARY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                self.banner_notice = None;
+                            }
+                        });
+                    });
+                });
+        }
 
         ui.add_space(12.0);
 
@@ -658,16 +790,24 @@ impl RdpClientApp {
             .cloned()
             .collect();
 
-        visible.sort_by(|a, b| {
-            let ord = a
+        visible.sort_by(|a, b| match self.store.sort_mode {
+            SortMode::NameAsc => a
                 .display_title()
                 .to_lowercase()
-                .cmp(&b.display_title().to_lowercase());
-            if self.store.sort_asc {
-                ord
-            } else {
-                ord.reverse()
-            }
+                .cmp(&b.display_title().to_lowercase()),
+            SortMode::NameDesc => b
+                .display_title()
+                .to_lowercase()
+                .cmp(&a.display_title().to_lowercase()),
+            SortMode::Recent => b
+                .last_connected_at
+                .unwrap_or(0)
+                .cmp(&a.last_connected_at.unwrap_or(0))
+                .then_with(|| {
+                    a.display_title()
+                        .to_lowercase()
+                        .cmp(&b.display_title().to_lowercase())
+                }),
         });
 
         if visible.is_empty() {
@@ -706,6 +846,7 @@ impl RdpClientApp {
             ToggleFavorite(String),
             Edit(PcProfile),
             Duplicate(PcProfile),
+            ExportRdp(PcProfile),
             Delete(String),
         }
         let mut action: Option<CardAction> = None;
@@ -898,6 +1039,9 @@ impl RdpClientApp {
                                     if ui.button("Duplicate").clicked() {
                                         action = Some(CardAction::Duplicate(pc.clone()));
                                     }
+                                    if ui.button("Export .rdp").clicked() {
+                                        action = Some(CardAction::ExportRdp(pc.clone()));
+                                    }
                                     let fav_lbl = if pc.favorite {
                                         "Remove favorite"
                                     } else {
@@ -1032,6 +1176,9 @@ impl RdpClientApp {
                     }
                     self.store.profiles.push(pc);
                     storage::save_profiles(&self.store);
+                }
+                CardAction::ExportRdp(pc) => {
+                    self.export_profile_to_rdp(&pc);
                 }
                 CardAction::Delete(id) => {
                     self.store.profiles.retain(|p| p.id != id);
@@ -1230,6 +1377,30 @@ impl RdpClientApp {
                             ui.add_space(16.0);
                             ui.checkbox(&mut editor.profile.favorite, "Pin to Favorites");
                         });
+
+                        if let Some(fp) = editor.profile.trusted_cert_fingerprint.clone() {
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Trusted certificate:")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                let short = if fp.len() > 23 {
+                                    format!("{}…", &fp[..23])
+                                } else {
+                                    fp
+                                };
+                                ui.label(
+                                    RichText::new(short)
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui.small_button("Forget").clicked() {
+                                    editor.profile.trusted_cert_fingerprint = None;
+                                }
+                            });
+                        }
                     });
                 }
                 EditorTab::Display => {
@@ -1754,6 +1925,67 @@ impl RdpClientApp {
             self.connect_prompt = None;
         }
     }
+
+    fn render_rdp_import_modal(&mut self, ctx: &egui::Context) {
+        let mut import_path: Option<PathBuf> = None;
+        let mut cancel = false;
+
+        if let Some(path_text) = self.rdp_import_path.as_mut() {
+            egui::Window::new("Import .rdp file")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(460.0, 160.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Paste the path to a Windows .rdp file, or drag and drop any .rdp file onto this window.",
+                        )
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(10.0);
+                    let resp = ui.add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::TextEdit::singleline(path_text)
+                            .hint_text(r"C:\Users\you\Desktop\server.rdp")
+                            .margin(egui::vec2(10.0, 6.0)),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Import").size(13.0).color(ACCENT_TEXT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(96.0, 32.0));
+                        if ui.add(btn).clicked() || enter {
+                            let cleaned = path_text.trim().trim_matches('"');
+                            if !cleaned.is_empty() {
+                                import_path = Some(PathBuf::from(cleaned));
+                            }
+                        }
+                        if ui
+                            .add_sized([84.0, 32.0], egui::Button::new("Cancel"))
+                            .clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+
+        if let Some(path) = import_path {
+            self.rdp_import_path = None;
+            self.import_rdp_from_path(&path);
+        } else if cancel {
+            self.rdp_import_path = None;
+        }
+    }
+
     /// Renders one complete frame of the Devices gallery and any active RDP sessions.
     /// Shared by both the GPU (`eframe` / `wgpu`) and CPU GDI (`egui_software_backend`) hosts.
     pub fn render_frame(&mut self, ctx: &egui::Context) {
@@ -1762,19 +1994,80 @@ impl RdpClientApp {
             self.theme_applied = true;
         }
 
+        // Handle OS drag-and-drop of `.rdp` files onto the gallery window
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
+                })
+                .collect()
+        });
+        for path in dropped {
+            self.import_rdp_from_path(&path);
+        }
+
         if let Some((profile, password)) = self.cli_auto_connect.take() {
             self.launch_session_window(ctx, profile, password);
         }
 
         // 1. Always render the Main Windows 11 Devices Gallery window
         self.render_gallery_shell(ctx);
+        self.render_rdp_import_modal(ctx);
 
         // 2. Poll and render each active RDP session in its own separate window
         //    (or embedded window when running on the CPU GDI software fallback)
         let mut still_open = Vec::with_capacity(self.sessions.len());
-        for mut session in self.sessions.drain(..) {
-            if session.poll_events() && session.render_viewport(ctx) {
-                still_open.push(session);
+        let mut sessions = std::mem::take(&mut self.sessions);
+        for mut session in sessions.drain(..) {
+            if !session.poll_events() {
+                continue;
+            }
+            match session.render_viewport(ctx) {
+                SessionViewportOutcome::KeepOpen => {
+                    still_open.push(session);
+                }
+                SessionViewportOutcome::Close => {}
+                SessionViewportOutcome::TrustCertificate(fp) => {
+                    if let Some(p) = self
+                        .store
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.id == session.profile_id)
+                    {
+                        p.trusted_cert_fingerprint = Some(fp.clone());
+                        storage::save_profiles(&self.store);
+                    }
+                    let seq = self.next_session_seq;
+                    self.next_session_seq += 1;
+                    if let Err(e) = self.spawn_session_worker(ctx, &mut session, Some(fp), seq) {
+                        session.status = SessionWindowStatus::Failed(format!(
+                            "Failed to restart session after trusting certificate: {e}"
+                        ));
+                    }
+                    still_open.push(session);
+                }
+                SessionViewportOutcome::ReconnectNow => {
+                    let trusted_fp = self
+                        .store
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == session.profile_id)
+                        .and_then(|p| p.trusted_cert_fingerprint.clone());
+                    let seq = self.next_session_seq;
+                    self.next_session_seq += 1;
+                    if let Err(e) =
+                        self.spawn_session_worker(ctx, &mut session, trusted_fp, seq)
+                    {
+                        session.status =
+                            SessionWindowStatus::Failed(format!("Reconnect failed: {e}"));
+                    }
+                    still_open.push(session);
+                }
             }
         }
         self.sessions = still_open;

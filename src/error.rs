@@ -12,6 +12,13 @@ pub enum RdpClientError {
     #[error("TLS handshake or certificate error: {0}")]
     Tls(String),
 
+    #[error("untrusted server certificate for {host} (SHA-256: {actual_fingerprint})")]
+    UntrustedCertificate {
+        host: String,
+        expected_fingerprint: Option<String>,
+        actual_fingerprint: String,
+    },
+
     #[error("RDP connection handshake failed: {0}")]
     Connector(#[from] ironrdp::connector::ConnectorError),
 

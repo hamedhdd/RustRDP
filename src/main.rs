@@ -11,6 +11,7 @@ mod gui;
 mod input;
 mod monitors;
 mod network;
+mod rdp_file;
 mod renderer;
 mod session;
 mod session_window;
@@ -102,7 +103,7 @@ fn run() -> Result<()> {
             .build()?;
         let local = tokio::task::LocalSet::new();
         return local.block_on(&rt, async move {
-            let connected = connect_rdp(&cfg, None).await?;
+            let connected = connect_rdp(&cfg, None, None, false).await?;
             let sink = Box::new(SharedFramebufferSink::new(fb, cfg.screenshot.clone(), None));
             run_active_session(connected, cmd_rx, clip_rx, sink).await
         });
