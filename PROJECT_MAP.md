@@ -16,10 +16,10 @@ rust-rdp-client/
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
     ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities handshake
-    ├── input.rs        # Winit mouse/keyboard/wheel -> IronRDP FastPathInputEvent translator
+    ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
     ├── renderer.rs     # FramebufferSink trait, WatchFramebufferSink, and PNG export
     ├── session.rs      # ActiveStage PDU loop, DecodedImage updates, and graceful shutdown
-    └── gui.rs          # Winit ApplicationHandler + Softbuffer software framebuffer window
+    └── gui.rs          # eframe/egui connection launcher & interactive remote desktop canvas
 ```
 
 ## 2. Data & Telemetry Flow

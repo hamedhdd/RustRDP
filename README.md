@@ -1,12 +1,12 @@
 # rust-rdp-client
 
-A 100% pure-Rust Remote Desktop Protocol (RDP) client powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, `winit`, and `softbuffer`. It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
+A 100% pure-Rust Remote Desktop Protocol (RDP) client powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, and `eframe`/`egui`. It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
 
 ## Architecture Overview
 
 - **Protocol & Security**: Pure-Rust X.224, MCS, GCC, CredSSP/NLA (`sspi`), TLS (`rustls` via `ironrdp-tls`), and FastPath graphics/input (`ironrdp`).
-- **Async Transport**: Single-threaded `tokio::task::LocalSet` runtime driving `TokioFramed<TlsStream<TcpStream>>` cleanly alongside the `winit` GUI thread.
-- **Rendering & Input**: Software framebuffer blitting via `softbuffer` (`0x00RRGGBB`) with XT Set-1 scancode keyboard translation and mouse/wheel forwarding.
+- **Async Transport**: Single-threaded `tokio::task::LocalSet` runtime driving `TokioFramed<TlsStream<TcpStream>>` cleanly alongside the `eframe` GUI thread.
+- **Interactive GUI & Input**: Native `eframe`/`egui` connection launcher (supports `host:port`, custom `--port`, masked password with Show/Hide, resolution presets, security mode, inline error banners, and Disconnect/Reconnect) + live RGBA32 remote desktop canvas with XT Set-1 scancode keyboard, mouse, and scroll wheel forwarding.
 - **Headless & Screenshot Mode**: Supports `--headless` and `--screenshot <path.png>` for automated verification without opening a GUI window.
 
 ## Prerequisites

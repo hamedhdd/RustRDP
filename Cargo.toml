@@ -7,13 +7,12 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core"] }
 ironrdp-tls = { version = "0.2.0", features = ["rustls"] }
 ironrdp-tokio = "0.7.0"
-softbuffer = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-winit = "0.30"

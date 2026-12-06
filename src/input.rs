@@ -1,9 +1,8 @@
+use eframe::egui::{self, Key, PointerButton};
 use ironrdp::input::{Database, MouseButton, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
-use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta};
-use winit::keyboard::{KeyCode, PhysicalKey};
 
-/// Translates `winit` keyboard and mouse events into IronRDP `FastPathInputEvent`s.
+/// Translates `egui` keyboard and mouse events into IronRDP `FastPathInputEvent`s.
 pub struct InputTranslator {
     database: Database,
 }
@@ -22,39 +21,29 @@ impl InputTranslator {
         self.apply_ops([Operation::MouseMove(ironrdp::input::MousePosition { x, y })])
     }
 
-    /// Translates mouse button press/release into FastPath mouse events.
+    /// Translates `egui::PointerButton` press/release into FastPath mouse events.
     pub fn on_mouse_button(
         &mut self,
-        button: WinitMouseButton,
-        state: ElementState,
+        button: PointerButton,
+        pressed: bool,
     ) -> Vec<FastPathInputEvent> {
         let Some(rdp_button) = map_mouse_button(button) else {
             return Vec::new();
         };
-        let op = match state {
-            ElementState::Pressed => Operation::MouseButtonPressed(rdp_button),
-            ElementState::Released => Operation::MouseButtonReleased(rdp_button),
+        let op = if pressed {
+            Operation::MouseButtonPressed(rdp_button)
+        } else {
+            Operation::MouseButtonReleased(rdp_button)
         };
         self.apply_ops([op])
     }
 
-    /// Translates mouse wheel scroll deltas into FastPath wheel events.
-    pub fn on_mouse_wheel(&mut self, delta: MouseScrollDelta) -> Vec<FastPathInputEvent> {
-        let (is_vertical, amount) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => {
-                if y.abs() >= x.abs() {
-                    (true, (y * 120.0).round() as i16)
-                } else {
-                    (false, (x * 120.0).round() as i16)
-                }
-            }
-            MouseScrollDelta::PixelDelta(pos) => {
-                if pos.y.abs() >= pos.x.abs() {
-                    (true, pos.y.round().clamp(-32768.0, 32767.0) as i16)
-                } else {
-                    (false, pos.x.round().clamp(-32768.0, 32767.0) as i16)
-                }
-            }
+    /// Translates `egui::MouseWheel` scroll deltas into FastPath wheel events.
+    pub fn on_mouse_wheel(&mut self, delta: egui::Vec2) -> Vec<FastPathInputEvent> {
+        let (is_vertical, amount) = if delta.y.abs() >= delta.x.abs() {
+            (true, (delta.y * 3.0).round().clamp(-32768.0, 32767.0) as i16)
+        } else {
+            (false, (delta.x * 3.0).round().clamp(-32768.0, 32767.0) as i16)
         };
 
         if amount == 0 {
@@ -67,22 +56,25 @@ impl InputTranslator {
         })])
     }
 
-    /// Translates physical keyboard key events into XT scancodes.
-    pub fn on_keyboard_input(
-        &mut self,
-        physical_key: PhysicalKey,
-        state: ElementState,
-    ) -> Vec<FastPathInputEvent> {
-        let PhysicalKey::Code(code) = physical_key else {
+    /// Translates `egui::Key` press/release into XT Set-1 scancodes.
+    pub fn on_key(&mut self, key: Key, pressed: bool) -> Vec<FastPathInputEvent> {
+        let Some(scancode) = map_egui_key_to_scancode(key) else {
             return Vec::new();
         };
-        let Some(scancode) = map_keycode_to_scancode(code) else {
-            return Vec::new();
+        let op = if pressed {
+            Operation::KeyPressed(scancode)
+        } else {
+            Operation::KeyReleased(scancode)
         };
+        self.apply_ops([op])
+    }
 
-        let op = match state {
-            ElementState::Pressed => Operation::KeyPressed(scancode),
-            ElementState::Released => Operation::KeyReleased(scancode),
+    /// Translates modifier key state changes (Shift, Ctrl, Alt, Command/Win) into scancodes.
+    pub fn on_modifier(&mut self, scancode: Scancode, pressed: bool) -> Vec<FastPathInputEvent> {
+        let op = if pressed {
+            Operation::KeyPressed(scancode)
+        } else {
+            Operation::KeyReleased(scancode)
         };
         self.apply_ops([op])
     }
@@ -92,123 +84,93 @@ impl InputTranslator {
     }
 }
 
-fn map_mouse_button(button: WinitMouseButton) -> Option<MouseButton> {
+fn map_mouse_button(button: PointerButton) -> Option<MouseButton> {
     match button {
-        WinitMouseButton::Left => Some(MouseButton::Left),
-        WinitMouseButton::Right => Some(MouseButton::Right),
-        WinitMouseButton::Middle => Some(MouseButton::Middle),
-        WinitMouseButton::Back => Some(MouseButton::X1),
-        WinitMouseButton::Forward => Some(MouseButton::X2),
-        WinitMouseButton::Other(_) => None,
+        PointerButton::Primary => Some(MouseButton::Left),
+        PointerButton::Secondary => Some(MouseButton::Right),
+        PointerButton::Middle => Some(MouseButton::Middle),
+        PointerButton::Extra1 => Some(MouseButton::X1),
+        PointerButton::Extra2 => Some(MouseButton::X2),
     }
 }
 
-/// Maps `winit::keyboard::KeyCode` to XT Set-1 scancodes (`Scancode::from_u8(extended, code)`).
-fn map_keycode_to_scancode(code: KeyCode) -> Option<Scancode> {
-    let (extended, sc) = match code {
-        KeyCode::Escape => (false, 0x01),
-        KeyCode::Digit1 => (false, 0x02),
-        KeyCode::Digit2 => (false, 0x03),
-        KeyCode::Digit3 => (false, 0x04),
-        KeyCode::Digit4 => (false, 0x05),
-        KeyCode::Digit5 => (false, 0x06),
-        KeyCode::Digit6 => (false, 0x07),
-        KeyCode::Digit7 => (false, 0x08),
-        KeyCode::Digit8 => (false, 0x09),
-        KeyCode::Digit9 => (false, 0x0A),
-        KeyCode::Digit0 => (false, 0x0B),
-        KeyCode::Minus => (false, 0x0C),
-        KeyCode::Equal => (false, 0x0D),
-        KeyCode::Backspace => (false, 0x0E),
-        KeyCode::Tab => (false, 0x0F),
-        KeyCode::KeyQ => (false, 0x10),
-        KeyCode::KeyW => (false, 0x11),
-        KeyCode::KeyE => (false, 0x12),
-        KeyCode::KeyR => (false, 0x13),
-        KeyCode::KeyT => (false, 0x14),
-        KeyCode::KeyY => (false, 0x15),
-        KeyCode::KeyU => (false, 0x16),
-        KeyCode::KeyI => (false, 0x17),
-        KeyCode::KeyO => (false, 0x18),
-        KeyCode::KeyP => (false, 0x19),
-        KeyCode::BracketLeft => (false, 0x1A),
-        KeyCode::BracketRight => (false, 0x1B),
-        KeyCode::Enter => (false, 0x1C),
-        KeyCode::ControlLeft => (false, 0x1D),
-        KeyCode::KeyA => (false, 0x1E),
-        KeyCode::KeyS => (false, 0x1F),
-        KeyCode::KeyD => (false, 0x20),
-        KeyCode::KeyF => (false, 0x21),
-        KeyCode::KeyG => (false, 0x22),
-        KeyCode::KeyH => (false, 0x23),
-        KeyCode::KeyJ => (false, 0x24),
-        KeyCode::KeyK => (false, 0x25),
-        KeyCode::KeyL => (false, 0x26),
-        KeyCode::Semicolon => (false, 0x27),
-        KeyCode::Quote => (false, 0x28),
-        KeyCode::Backquote => (false, 0x29),
-        KeyCode::ShiftLeft => (false, 0x2A),
-        KeyCode::Backslash => (false, 0x2B),
-        KeyCode::KeyZ => (false, 0x2C),
-        KeyCode::KeyX => (false, 0x2D),
-        KeyCode::KeyC => (false, 0x2E),
-        KeyCode::KeyV => (false, 0x2F),
-        KeyCode::KeyB => (false, 0x30),
-        KeyCode::KeyN => (false, 0x31),
-        KeyCode::KeyM => (false, 0x32),
-        KeyCode::Comma => (false, 0x33),
-        KeyCode::Period => (false, 0x34),
-        KeyCode::Slash => (false, 0x35),
-        KeyCode::ShiftRight => (false, 0x36),
-        KeyCode::NumpadMultiply => (false, 0x37),
-        KeyCode::AltLeft => (false, 0x38),
-        KeyCode::Space => (false, 0x39),
-        KeyCode::CapsLock => (false, 0x3A),
-        KeyCode::F1 => (false, 0x3B),
-        KeyCode::F2 => (false, 0x3C),
-        KeyCode::F3 => (false, 0x3D),
-        KeyCode::F4 => (false, 0x3E),
-        KeyCode::F5 => (false, 0x3F),
-        KeyCode::F6 => (false, 0x40),
-        KeyCode::F7 => (false, 0x41),
-        KeyCode::F8 => (false, 0x42),
-        KeyCode::F9 => (false, 0x43),
-        KeyCode::F10 => (false, 0x44),
-        KeyCode::NumLock => (false, 0x45),
-        KeyCode::ScrollLock => (false, 0x46),
-        KeyCode::Numpad7 => (false, 0x47),
-        KeyCode::Numpad8 => (false, 0x48),
-        KeyCode::Numpad9 => (false, 0x49),
-        KeyCode::NumpadSubtract => (false, 0x4A),
-        KeyCode::Numpad4 => (false, 0x4B),
-        KeyCode::Numpad5 => (false, 0x4C),
-        KeyCode::Numpad6 => (false, 0x4D),
-        KeyCode::NumpadAdd => (false, 0x4E),
-        KeyCode::Numpad1 => (false, 0x4F),
-        KeyCode::Numpad2 => (false, 0x50),
-        KeyCode::Numpad3 => (false, 0x51),
-        KeyCode::Numpad0 => (false, 0x52),
-        KeyCode::NumpadDecimal => (false, 0x53),
-        KeyCode::F11 => (false, 0x57),
-        KeyCode::F12 => (false, 0x58),
-        KeyCode::NumpadEnter => (true, 0x1C),
-        KeyCode::ControlRight => (true, 0x1D),
-        KeyCode::NumpadDivide => (true, 0x35),
-        KeyCode::PrintScreen => (true, 0x37),
-        KeyCode::AltRight => (true, 0x38),
-        KeyCode::Home => (true, 0x47),
-        KeyCode::ArrowUp => (true, 0x48),
-        KeyCode::PageUp => (true, 0x49),
-        KeyCode::ArrowLeft => (true, 0x4B),
-        KeyCode::ArrowRight => (true, 0x4D),
-        KeyCode::End => (true, 0x4F),
-        KeyCode::ArrowDown => (true, 0x50),
-        KeyCode::PageDown => (true, 0x51),
-        KeyCode::Insert => (true, 0x52),
-        KeyCode::Delete => (true, 0x53),
-        KeyCode::SuperLeft => (true, 0x5B),
-        KeyCode::SuperRight => (true, 0x5C),
-        KeyCode::ContextMenu => (true, 0x5D),
+/// Maps `egui::Key` to XT Set-1 scancodes (`Scancode::from_u8(extended, code)`).
+fn map_egui_key_to_scancode(key: Key) -> Option<Scancode> {
+    let (extended, sc) = match key {
+        Key::Escape => (false, 0x01),
+        Key::Num1 => (false, 0x02),
+        Key::Num2 => (false, 0x03),
+        Key::Num3 => (false, 0x04),
+        Key::Num4 => (false, 0x05),
+        Key::Num5 => (false, 0x06),
+        Key::Num6 => (false, 0x07),
+        Key::Num7 => (false, 0x08),
+        Key::Num8 => (false, 0x09),
+        Key::Num9 => (false, 0x0A),
+        Key::Num0 => (false, 0x0B),
+        Key::Minus => (false, 0x0C),
+        Key::Equals => (false, 0x0D),
+        Key::Backspace => (false, 0x0E),
+        Key::Tab => (false, 0x0F),
+        Key::Q => (false, 0x10),
+        Key::W => (false, 0x11),
+        Key::E => (false, 0x12),
+        Key::R => (false, 0x13),
+        Key::T => (false, 0x14),
+        Key::Y => (false, 0x15),
+        Key::U => (false, 0x16),
+        Key::I => (false, 0x17),
+        Key::O => (false, 0x18),
+        Key::P => (false, 0x19),
+        Key::OpenBracket => (false, 0x1A),
+        Key::CloseBracket => (false, 0x1B),
+        Key::Enter => (false, 0x1C),
+        Key::A => (false, 0x1E),
+        Key::S => (false, 0x1F),
+        Key::D => (false, 0x20),
+        Key::F => (false, 0x21),
+        Key::G => (false, 0x22),
+        Key::H => (false, 0x23),
+        Key::J => (false, 0x24),
+        Key::K => (false, 0x25),
+        Key::L => (false, 0x26),
+        Key::Semicolon => (false, 0x27),
+        Key::Quote => (false, 0x28),
+        Key::Backtick => (false, 0x29),
+        Key::Backslash => (false, 0x2B),
+        Key::Z => (false, 0x2C),
+        Key::X => (false, 0x2D),
+        Key::C => (false, 0x2E),
+        Key::V => (false, 0x2F),
+        Key::B => (false, 0x30),
+        Key::N => (false, 0x31),
+        Key::M => (false, 0x32),
+        Key::Comma => (false, 0x33),
+        Key::Period => (false, 0x34),
+        Key::Slash => (false, 0x35),
+        Key::Space => (false, 0x39),
+        Key::F1 => (false, 0x3B),
+        Key::F2 => (false, 0x3C),
+        Key::F3 => (false, 0x3D),
+        Key::F4 => (false, 0x3E),
+        Key::F5 => (false, 0x3F),
+        Key::F6 => (false, 0x40),
+        Key::F7 => (false, 0x41),
+        Key::F8 => (false, 0x42),
+        Key::F9 => (false, 0x43),
+        Key::F10 => (false, 0x44),
+        Key::F11 => (false, 0x57),
+        Key::F12 => (false, 0x58),
+        Key::Home => (true, 0x47),
+        Key::ArrowUp => (true, 0x48),
+        Key::PageUp => (true, 0x49),
+        Key::ArrowLeft => (true, 0x4B),
+        Key::ArrowRight => (true, 0x4D),
+        Key::End => (true, 0x4F),
+        Key::ArrowDown => (true, 0x50),
+        Key::PageDown => (true, 0x51),
+        Key::Insert => (true, 0x52),
+        Key::Delete => (true, 0x53),
         _ => return None,
     };
 
@@ -226,12 +188,10 @@ mod tests {
         let move_events = translator.on_cursor_moved(100, 200);
         assert_eq!(move_events.len(), 1);
 
-        let click_events =
-            translator.on_mouse_button(WinitMouseButton::Left, ElementState::Pressed);
+        let click_events = translator.on_mouse_button(PointerButton::Primary, true);
         assert_eq!(click_events.len(), 1);
 
-        let key_events = translator
-            .on_keyboard_input(PhysicalKey::Code(KeyCode::KeyA), ElementState::Pressed);
+        let key_events = translator.on_key(Key::A, true);
         assert_eq!(key_events.len(), 1);
     }
 }

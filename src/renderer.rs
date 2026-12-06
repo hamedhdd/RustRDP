@@ -15,20 +15,6 @@ pub struct FrameSnapshot {
     pub rgba: Vec<u8>,
 }
 
-impl FrameSnapshot {
-    /// Converts RGBA32 bytes into `0x00RRGGBB` `u32` pixels expected by `softbuffer`.
-    pub fn to_argb_u32(&self, dst: &mut Vec<u32>) {
-        dst.clear();
-        dst.reserve(self.rgba.len() / 4);
-        for px in self.rgba.chunks_exact(4) {
-            let r = u32::from(px[0]);
-            let g = u32::from(px[1]);
-            let b = u32::from(px[2]);
-            dst.push((r << 16) | (g << 8) | b);
-        }
-    }
-}
-
 /// Abstraction for consuming decoded remote desktop frames (DIP/OCP).
 pub trait FramebufferSink: Send {
     fn on_frame(&mut self, frame: FrameSnapshot);
@@ -104,14 +90,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_rgba_to_argb_u32() {
+    fn frame_snapshot_preserves_dimensions_and_rgba() {
         let snap = FrameSnapshot {
             width: 2,
             height: 1,
             rgba: vec![255, 0, 0, 255, 0, 128, 64, 255],
         };
-        let mut out = Vec::new();
-        snap.to_argb_u32(&mut out);
-        assert_eq!(out, vec![0x00FF_0000, 0x0000_8040]);
+        assert_eq!(snap.width, 2);
+        assert_eq!(snap.height, 1);
+        assert_eq!(snap.rgba.len(), 8);
     }
 }
