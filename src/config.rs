@@ -56,6 +56,10 @@ pub struct CliArgs {
     #[arg(long, value_enum, default_value_t = SecurityMode::Auto)]
     pub security: SecurityMode,
 
+    /// Start the session in full-screen mode.
+    #[arg(long, default_value_t = false)]
+    pub fullscreen: bool,
+
     /// Run without opening a GUI window (requires --host, --username, --password).
     #[arg(long, default_value_t = false)]
     pub headless: bool,
@@ -231,6 +235,7 @@ mod tests {
             width: 1280,
             height: 720,
             security: SecurityMode::Nla,
+            fullscreen: false,
             headless: false,
             screenshot: None,
         }
@@ -246,11 +251,11 @@ mod tests {
     #[test]
     fn parses_host_with_custom_port() {
         let mut args = sample_args();
-        args.host = Some("ww.workspace.abrha.online:20574".to_owned());
+        args.host = Some("rdp.example.com:20574".to_owned());
         let cfg = RdpConfig::from_cli(args).expect("host:port config");
-        assert_eq!(cfg.host, "ww.workspace.abrha.online");
+        assert_eq!(cfg.host, "rdp.example.com");
         assert_eq!(cfg.port, 20574);
-        assert_eq!(cfg.socket_addr(), "ww.workspace.abrha.online:20574");
+        assert_eq!(cfg.socket_addr(), "rdp.example.com:20574");
     }
 
     #[test]

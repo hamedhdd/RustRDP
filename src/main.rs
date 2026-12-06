@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
+
 mod config;
 mod connector;
 mod error;

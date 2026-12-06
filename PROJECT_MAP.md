@@ -42,4 +42,4 @@ rust-rdp-client/
 ## 3. CLI & Interface Contract
 
 - Binary: `rust-rdp-client`
-- Flags: `--host`, `--port`, `--username`, `--password`, `--domain`, `--width`, `--height`, `--security [auto|nla|tls]`, `--headless`, `--screenshot <PATH>`
+- Flags: `--host`, `--port`, `--username`, `--password`, `--domain`, `--width`, `--height`, `--security [auto|nla|tls]`, `--fullscreen`, `--headless`, `--screenshot <PATH>`

@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions};
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
+    RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
 use ironrdp::input::Scancode;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use tokio::sync::{mpsc, watch};
@@ -12,6 +15,24 @@ use crate::error::Result;
 use crate::input::InputTranslator;
 use crate::renderer::{FrameSnapshot, WatchFramebufferSink};
 use crate::session::run_active_session;
+
+// Unslop Graphite Dark Neutral Ramp + One Intentional Accent
+const BG_RAIL: Color32 = Color32::from_rgb(15, 15, 16); // #0F0F10
+const BG_WORKSPACE: Color32 = Color32::from_rgb(20, 20, 21); // #141415
+const BG_CARD: Color32 = Color32::from_rgb(25, 25, 27); // #19191B
+const BG_RAISED: Color32 = Color32::from_rgb(35, 35, 37); // #232325
+const BG_HOVER: Color32 = Color32::from_rgb(44, 44, 48); // #2C2C30
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 237, 237); // #EDEDED
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 166); // #A1A1A6
+const TEXT_MUTED: Color32 = Color32::from_rgb(133, 133, 139); // #85858B
+const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(237, 237, 237, 20); // ~8%
+const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(237, 237, 237, 40); // ~16%
+const ACCENT_SELECT: Color32 = Color32::from_rgb(59, 130, 246); // Cobalt selection
+const SEMANTIC_LIVE: Color32 = Color32::from_rgb(76, 195, 138); // #4CC38A
+const SEMANTIC_WARN: Color32 = Color32::from_rgb(229, 168, 72);
+const SEMANTIC_ERR_BG: Color32 = Color32::from_rgb(42, 22, 24);
+const SEMANTIC_ERR_BORDER: Color32 = Color32::from_rgb(127, 43, 49);
+const SEMANTIC_ERR_TEXT: Color32 = Color32::from_rgb(242, 184, 188);
 
 /// Connection lifecycle state surfaced in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +50,16 @@ enum SessionEvent {
     Disconnected(Option<String>),
 }
 
+/// Resolution preset selection for the launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionPreset {
+    Hd720,
+    Hd900,
+    Fhd1080,
+    FitMonitor,
+    Custom,
+}
+
 /// Form state for the interactive connection launcher.
 struct ConnectionForm {
     host: String,
@@ -39,11 +70,20 @@ struct ConnectionForm {
     domain: String,
     width_text: String,
     height_text: String,
+    preset: ResolutionPreset,
     security: SecurityMode,
+    start_fullscreen: bool,
 }
 
 impl ConnectionForm {
     fn from_cli(args: &CliArgs) -> Self {
+        let preset = match (args.width, args.height) {
+            (1280, 720) => ResolutionPreset::Hd720,
+            (1600, 900) => ResolutionPreset::Hd900,
+            (1920, 1080) => ResolutionPreset::Fhd1080,
+            _ => ResolutionPreset::Custom,
+        };
+
         Self {
             host: args.host.clone().unwrap_or_default(),
             port_text: args.port.to_string(),
@@ -53,29 +93,74 @@ impl ConnectionForm {
             domain: args.domain.clone().unwrap_or_default(),
             width_text: args.width.to_string(),
             height_text: args.height.to_string(),
+            preset,
             security: args.security,
+            start_fullscreen: args.fullscreen,
         }
     }
 
-    fn to_config(&self) -> Result<RdpConfig> {
+    fn apply_preset(&mut self, preset: ResolutionPreset, monitor_size: Option<Vec2>) {
+        self.preset = preset;
+        match preset {
+            ResolutionPreset::Hd720 => {
+                self.width_text = "1280".to_owned();
+                self.height_text = "720".to_owned();
+            }
+            ResolutionPreset::Hd900 => {
+                self.width_text = "1600".to_owned();
+                self.height_text = "900".to_owned();
+            }
+            ResolutionPreset::Fhd1080 => {
+                self.width_text = "1920".to_owned();
+                self.height_text = "1080".to_owned();
+            }
+            ResolutionPreset::FitMonitor => {
+                if let Some(size) = monitor_size {
+                    let w = (size.x.round() as u16).clamp(640, 7680);
+                    let h = (size.y.round() as u16).clamp(480, 4320);
+                    self.width_text = w.to_string();
+                    self.height_text = h.to_string();
+                } else {
+                    self.width_text = "1920".to_owned();
+                    self.height_text = "1080".to_owned();
+                }
+            }
+            ResolutionPreset::Custom => {}
+        }
+    }
+
+    fn to_config(&self, monitor_size: Option<Vec2>) -> Result<RdpConfig> {
         let default_port: u16 = self.port_text.trim().parse().map_err(|_| {
             crate::error::RdpClientError::Config(format!(
                 "invalid port '{}'",
                 self.port_text.trim()
             ))
         })?;
-        let width: u16 = self.width_text.trim().parse().map_err(|_| {
-            crate::error::RdpClientError::Config(format!(
-                "invalid width '{}'",
-                self.width_text.trim()
-            ))
-        })?;
-        let height: u16 = self.height_text.trim().parse().map_err(|_| {
-            crate::error::RdpClientError::Config(format!(
-                "invalid height '{}'",
-                self.height_text.trim()
-            ))
-        })?;
+
+        let (width, height) = if self.preset == ResolutionPreset::FitMonitor {
+            if let Some(size) = monitor_size {
+                (
+                    (size.x.round() as u16).clamp(640, 7680),
+                    (size.y.round() as u16).clamp(480, 4320),
+                )
+            } else {
+                (1920, 1080)
+            }
+        } else {
+            let w: u16 = self.width_text.trim().parse().map_err(|_| {
+                crate::error::RdpClientError::Config(format!(
+                    "invalid width '{}'",
+                    self.width_text.trim()
+                ))
+            })?;
+            let h: u16 = self.height_text.trim().parse().map_err(|_| {
+                crate::error::RdpClientError::Config(format!(
+                    "invalid height '{}'",
+                    self.height_text.trim()
+                ))
+            })?;
+            (w, h)
+        };
 
         RdpConfig::build(
             &self.host,
@@ -96,9 +181,12 @@ struct ActiveSessionHandle {
     frame_rx: watch::Receiver<Option<Arc<FrameSnapshot>>>,
     event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     active_addr: String,
+    desktop_width: u16,
+    desktop_height: u16,
 }
 
-/// Main `eframe` application hosting both the connection form and interactive remote desktop view.
+/// Main `eframe` application hosting the Operate-mode connection workspace
+/// and interactive Windows-RDP-style windowed/fullscreen remote desktop view.
 pub struct RdpClientApp {
     form: ConnectionForm,
     status: ConnectionStatus,
@@ -108,6 +196,9 @@ pub struct RdpClientApp {
     prev_modifiers: egui::Modifiers,
     auto_connect: bool,
     theme_applied: bool,
+    is_fullscreen: bool,
+    fullscreen_bar_pinned: bool,
+    fullscreen_bar_visible: bool,
 }
 
 impl RdpClientApp {
@@ -124,28 +215,66 @@ impl RdpClientApp {
             prev_modifiers: egui::Modifiers::NONE,
             auto_connect,
             theme_applied: false,
+            is_fullscreen: false,
+            fullscreen_bar_pinned: false,
+            fullscreen_bar_visible: true,
         }
     }
 
-    fn apply_operate_theme(ctx: &egui::Context) {
+    fn apply_graphite_theme(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size = egui::vec2(40.0, 32.0);
+        style.spacing.window_margin = Margin::same(16);
+
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(17, 19, 21);
-        visuals.window_fill = Color32::from_rgb(24, 27, 31);
-        visuals.extreme_bg_color = Color32::from_rgb(14, 16, 18);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 27, 31);
-        visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0, Color32::from_rgb(42, 47, 54));
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 34, 40);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 54, 62));
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 44, 52);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(72, 82, 96));
-        visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
-        visuals.selection.bg_fill = Color32::from_rgb(59, 130, 246);
-        ctx.set_visuals(visuals);
+        visuals.override_text_color = Some(TEXT_PRIMARY);
+        visuals.panel_fill = BG_WORKSPACE;
+        visuals.window_fill = BG_CARD;
+        visuals.extreme_bg_color = BG_RAISED;
+        visuals.faint_bg_color = BG_CARD;
+
+        visuals.widgets.noninteractive.bg_fill = BG_CARD;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+        visuals.widgets.inactive.bg_fill = BG_RAISED;
+        visuals.widgets.inactive.weak_bg_fill = BG_RAISED;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+        visuals.widgets.hovered.bg_fill = BG_HOVER;
+        visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, HAIRLINE_STRONG);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+        visuals.widgets.active.bg_fill = BG_HOVER;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_SELECT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+        visuals.selection.bg_fill = ACCENT_SELECT;
+        visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
+
+        style.visuals = visuals;
+        ctx.set_style(style);
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.is_fullscreen != enabled {
+            self.is_fullscreen = enabled;
+            self.fullscreen_bar_visible = enabled;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enabled));
+        }
     }
 
     fn start_connection(&mut self, ctx: &egui::Context) {
-        let cfg = match self.form.to_config() {
+        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+        let cfg = match self.form.to_config(monitor_size) {
             Ok(c) => c,
             Err(e) => {
                 self.status = ConnectionStatus::Failed(e.to_string());
@@ -154,6 +283,8 @@ impl RdpClientApp {
         };
 
         let active_addr = cfg.socket_addr();
+        let desktop_width = cfg.width;
+        let desktop_height = cfg.height;
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<FrameSnapshot>>>(None);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -168,6 +299,8 @@ impl RdpClientApp {
             frame_rx,
             event_rx,
             active_addr,
+            desktop_width,
+            desktop_height,
         });
 
         let spawn_res = std::thread::Builder::new()
@@ -222,16 +355,18 @@ impl RdpClientApp {
         }
     }
 
-    fn disconnect(&mut self) {
+    fn disconnect(&mut self, ctx: &egui::Context) {
         if self.session.is_some() {
             info!("disconnecting active RDP session");
         }
         self.session = None;
         self.texture = None;
         self.status = ConnectionStatus::Disconnected;
+        self.set_fullscreen(ctx, false);
     }
 
-    fn poll_session_events(&mut self) {
+    fn poll_session_events(&mut self, ctx: &egui::Context) {
+        let mut connected_now = false;
         let mut disconnect_reason: Option<Option<String>> = None;
 
         if let Some(session) = self.session.as_mut() {
@@ -239,6 +374,7 @@ impl RdpClientApp {
                 match ev {
                     SessionEvent::Connected => {
                         self.status = ConnectionStatus::Connected;
+                        connected_now = true;
                     }
                     SessionEvent::Disconnected(err) => {
                         disconnect_reason = Some(err);
@@ -247,9 +383,14 @@ impl RdpClientApp {
             }
         }
 
+        if connected_now && self.form.start_fullscreen {
+            self.set_fullscreen(ctx, true);
+        }
+
         if let Some(maybe_err) = disconnect_reason {
             self.session = None;
             self.texture = None;
+            self.set_fullscreen(ctx, false);
             self.status = match maybe_err {
                 Some(err) => ConnectionStatus::Failed(err),
                 None => ConnectionStatus::Disconnected,
@@ -257,209 +398,445 @@ impl RdpClientApp {
         }
     }
 
-    fn render_connection_screen(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(36.0);
+    fn render_launcher_rail(&self, ctx: &egui::Context) {
+        egui::SidePanel::left("launcher_rail")
+            .resizable(false)
+            .exact_width(248.0)
+            .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 27, 31))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 54)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(440.0);
-                        ui.heading(
-                            RichText::new("Rust RDP Client")
-                                .size(20.0)
-                                .color(Color32::from_rgb(240, 243, 247)),
-                        );
-                        ui.label(
-                            RichText::new("Pure-Rust IronRDP + Rustls (no Windows mstsc libraries)")
-                                .size(12.5)
-                                .color(Color32::from_rgb(148, 156, 168)),
-                        );
-                        ui.add_space(16.0);
+                    .fill(BG_RAIL)
+                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                // Brand mark (flat geometric monitor glyph, 1.5px stroke) + product name
+                ui.horizontal(|ui| {
+                    draw_monitor_mark(ui, TEXT_PRIMARY);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Rust RDP")
+                            .size(16.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
+                });
 
-                        if let ConnectionStatus::Failed(ref err) = self.status {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(56, 24, 28))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(185, 64, 72)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(err)
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(252, 198, 200)),
-                                    );
-                                });
-                            ui.add_space(12.0);
-                        }
+                ui.add_space(20.0);
 
-                        egui::Grid::new("rdp_connect_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 10.0])
+                // Live status block
+                let (dot_color, status_text) = match &self.status {
+                    ConnectionStatus::Disconnected => (TEXT_MUTED, "Ready"),
+                    ConnectionStatus::Connecting => (SEMANTIC_WARN, "Connecting"),
+                    ConnectionStatus::Connected => (SEMANTIC_LIVE, "Connected"),
+                    ConnectionStatus::Failed(_) => (SEMANTIC_ERR_TEXT, "Connection failed"),
+                };
+                ui.horizontal(|ui| {
+                    draw_status_dot(ui, dot_color);
+                    ui.label(RichText::new(status_text).size(13.0).color(TEXT_PRIMARY));
+                });
+
+                ui.add_space(24.0);
+                draw_section_caption(ui, "Protocol stack");
+                ui.add_space(8.0);
+                draw_meta_row(ui, "Engine", "IronRDP 0.13");
+                draw_meta_row(ui, "Transport", "Rustls TLS");
+                draw_meta_row(ui, "Auth", "CredSSP / NLA");
+                draw_meta_row(ui, "Native libs", "None (pure Rust)");
+
+                ui.add_space(24.0);
+                draw_section_caption(ui, "Shortcuts");
+                ui.add_space(8.0);
+                draw_shortcut_row(ui, "F11", "Toggle full screen");
+                draw_shortcut_row(ui, "Ctrl+Alt+F", "Toggle full screen");
+                draw_shortcut_row(ui, "Enter", "Connect session");
+            });
+    }
+
+    fn render_connection_workspace(&mut self, ctx: &egui::Context) {
+        self.render_launcher_rail(ctx);
+
+        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+        let is_connecting = self.status == ConnectionStatus::Connecting;
+        let mut submit_requested = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_WORKSPACE).inner_margin(Margin::same(24)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(600.0);
+
+                    ui.label(
+                        RichText::new("New connection")
+                            .size(20.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Connect directly to a remote Windows or xrdp host")
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(20.0);
+
+                    if let ConnectionStatus::Failed(ref err) = self.status {
+                        egui::Frame::new()
+                            .fill(SEMANTIC_ERR_BG)
+                            .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
-                                ui.label("Host / host:port");
-                                ui.add_sized(
-                                    [280.0, 28.0],
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(13.0)
+                                        .color(SEMANTIC_ERR_TEXT),
+                                );
+                            });
+                        ui.add_space(16.0);
+                    }
+
+                    // Group 1: Endpoint
+                    draw_group_card(ui, "Endpoint", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Host or host:port")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                let resp = ui.add_sized(
+                                    [360.0, 32.0],
                                     egui::TextEdit::singleline(&mut self.form.host)
-                                        .hint_text("e.g. ww.workspace.abrha.online:20574"),
+                                        .hint_text("rdp.example.com or 192.0.2.10:3389")
+                                        .margin(egui::vec2(10.0, 6.0)),
                                 );
-                                ui.end_row();
-
-                                ui.label("Port (default)");
-                                ui.add_sized(
-                                    [120.0, 28.0],
-                                    egui::TextEdit::singleline(&mut self.form.port_text)
-                                        .hint_text("3389"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Username");
-                                ui.add_sized(
-                                    [280.0, 28.0],
-                                    egui::TextEdit::singleline(&mut self.form.username)
-                                        .hint_text("Administrator"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Password");
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [220.0, 28.0],
-                                        egui::TextEdit::singleline(&mut self.form.password)
-                                            .password(!self.form.show_password),
-                                    );
-                                    let toggle_label = if self.form.show_password {
-                                        "Hide"
-                                    } else {
-                                        "Show"
-                                    };
-                                    if ui.button(toggle_label).clicked() {
-                                        self.form.show_password = !self.form.show_password;
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label("Domain (optional)");
-                                ui.add_sized(
-                                    [280.0, 28.0],
-                                    egui::TextEdit::singleline(&mut self.form.domain)
-                                        .hint_text("WORKGROUP or CORP"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Resolution");
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [72.0, 28.0],
-                                        egui::TextEdit::singleline(&mut self.form.width_text),
-                                    );
-                                    ui.label("×");
-                                    ui.add_sized(
-                                        [72.0, 28.0],
-                                        egui::TextEdit::singleline(&mut self.form.height_text),
-                                    );
-                                    if ui.button("720p").clicked() {
-                                        self.form.width_text = "1280".to_owned();
-                                        self.form.height_text = "720".to_owned();
-                                    }
-                                    if ui.button("1080p").clicked() {
-                                        self.form.width_text = "1920".to_owned();
-                                        self.form.height_text = "1080".to_owned();
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label("Security");
-                                egui::ComboBox::from_id_salt("security_mode")
-                                    .selected_text(match self.form.security {
-                                        SecurityMode::Auto => "Auto (NLA + TLS)",
-                                        SecurityMode::Nla => "NLA (CredSSP)",
-                                        SecurityMode::Tls => "TLS only",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.form.security,
-                                            SecurityMode::Auto,
-                                            "Auto (NLA + TLS)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.form.security,
-                                            SecurityMode::Nla,
-                                            "NLA (CredSSP)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.form.security,
-                                            SecurityMode::Tls,
-                                            "TLS only",
-                                        );
-                                    });
-                                ui.end_row();
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit_requested = true;
+                                }
                             });
 
-                        ui.add_space(18.0);
-                        let is_connecting = self.status == ConnectionStatus::Connecting;
-                        ui.horizontal(|ui| {
-                            let btn_text = if is_connecting {
-                                "Connecting..."
-                            } else {
-                                "Connect"
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(btn_text)
-                                    .size(14.0)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(37, 99, 235))
-                            .min_size(egui::vec2(130.0, 34.0));
+                            ui.add_space(12.0);
 
-                            if ui.add_enabled(!is_connecting, btn).clicked() {
-                                self.start_connection(ctx);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Port")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                let resp = ui.add_sized(
+                                    [96.0, 32.0],
+                                    egui::TextEdit::singleline(&mut self.form.port_text)
+                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .hint_text("3389")
+                                        .margin(egui::vec2(10.0, 6.0)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit_requested = true;
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Group 2: Credentials
+                    draw_group_card(ui, "Credentials", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Username")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                let resp = ui.add_sized(
+                                    [228.0, 32.0],
+                                    egui::TextEdit::singleline(&mut self.form.username)
+                                        .hint_text("Administrator")
+                                        .margin(egui::vec2(10.0, 6.0)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit_requested = true;
+                                }
+                            });
+
+                            ui.add_space(12.0);
+
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Domain")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+                                let resp = ui.add_sized(
+                                    [228.0, 32.0],
+                                    egui::TextEdit::singleline(&mut self.form.domain)
+                                        .hint_text("Optional")
+                                        .margin(egui::vec2(10.0, 6.0)),
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit_requested = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        ui.label(RichText::new("Password").size(12.0).color(TEXT_SECONDARY));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add_sized(
+                                [396.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.form.password)
+                                    .password(!self.form.show_password)
+                                    .hint_text("Password")
+                                    .margin(egui::vec2(10.0, 6.0)),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit_requested = true;
                             }
 
-                            if is_connecting {
-                                ui.spinner();
-                                if ui.button("Cancel").clicked() {
-                                    self.disconnect();
-                                }
+                            let toggle_label = if self.form.show_password {
+                                "Hide"
+                            } else {
+                                "Show"
+                            };
+                            if ui
+                                .add_sized([64.0, 32.0], egui::Button::new(toggle_label))
+                                .clicked()
+                            {
+                                self.form.show_password = !self.form.show_password;
                             }
                         });
                     });
-            });
-        });
-    }
 
-    fn render_remote_desktop(&mut self, ctx: &egui::Context) {
-        let mut should_disconnect = false;
+                    ui.add_space(12.0);
 
-        egui::TopBottomPanel::top("rdp_top_bar")
-            .exact_height(34.0)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if let Some(ref session) = self.session {
-                        ui.label(
-                            RichText::new(format!("Connected: {}", session.active_addr))
-                                .size(12.5)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Disconnect").clicked() {
-                            should_disconnect = true;
+                    // Group 3: Display and security
+                    draw_group_card(ui, "Display and security", |ui| {
+                        ui.label(RichText::new("Resolution").size(12.0).color(TEXT_SECONDARY));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for (preset, label) in [
+                                (ResolutionPreset::Hd720, "1280×720"),
+                                (ResolutionPreset::Hd900, "1600×900"),
+                                (ResolutionPreset::Fhd1080, "1920×1080"),
+                                (ResolutionPreset::FitMonitor, "Fit monitor"),
+                            ] {
+                                let selected = self.form.preset == preset;
+                                let mut btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.0)
+                                        .color(if selected {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_SECONDARY
+                                        }),
+                                )
+                                .corner_radius(CornerRadius::same(6));
+                                if selected {
+                                    btn = btn
+                                        .fill(BG_HOVER)
+                                        .stroke(Stroke::new(1.0, ACCENT_SELECT));
+                                }
+                                if ui.add_sized([88.0, 28.0], btn).clicked() {
+                                    self.form.apply_preset(preset, monitor_size);
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let w_resp = ui.add_sized(
+                                [80.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.form.width_text)
+                                    .font(FontId::new(13.0, FontFamily::Monospace))
+                                    .margin(egui::vec2(8.0, 6.0)),
+                            );
+                            ui.label(RichText::new("×").size(13.0).color(TEXT_MUTED));
+                            let h_resp = ui.add_sized(
+                                [80.0, 32.0],
+                                egui::TextEdit::singleline(&mut self.form.height_text)
+                                    .font(FontId::new(13.0, FontFamily::Monospace))
+                                    .margin(egui::vec2(8.0, 6.0)),
+                            );
+                            if w_resp.changed() || h_resp.changed() {
+                                self.form.preset = ResolutionPreset::Custom;
+                            }
+
+                            ui.add_space(16.0);
+                            ui.checkbox(
+                                &mut self.form.start_fullscreen,
+                                RichText::new("Start in full screen")
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Security").size(12.0).color(TEXT_SECONDARY));
+                            ui.add_space(8.0);
+                            egui::ComboBox::from_id_salt("security_mode")
+                                .width(180.0)
+                                .selected_text(match self.form.security {
+                                    SecurityMode::Auto => "Auto (NLA + TLS)",
+                                    SecurityMode::Nla => "NLA (CredSSP)",
+                                    SecurityMode::Tls => "TLS only",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.form.security,
+                                        SecurityMode::Auto,
+                                        "Auto (NLA + TLS)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.form.security,
+                                        SecurityMode::Nla,
+                                        "NLA (CredSSP)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.form.security,
+                                        SecurityMode::Tls,
+                                        "TLS only",
+                                    );
+                                });
+                        });
+                    });
+
+                    ui.add_space(20.0);
+
+                    // Primary & Secondary actions
+                    ui.horizontal(|ui| {
+                        let primary_label = if is_connecting {
+                            "Connecting"
+                        } else {
+                            "Connect"
+                        };
+                        let primary_btn = egui::Button::new(
+                            RichText::new(primary_label)
+                                .size(14.0)
+                                .color(BG_WORKSPACE),
+                        )
+                        .fill(TEXT_PRIMARY)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(128.0, 36.0));
+
+                        if ui.add_enabled(!is_connecting, primary_btn).clicked() {
+                            submit_requested = true;
+                        }
+
+                        if is_connecting {
+                            ui.add_space(8.0);
+                            ui.spinner();
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized([80.0, 36.0], egui::Button::new("Cancel"))
+                                .clicked()
+                            {
+                                self.disconnect(ctx);
+                            }
                         }
                     });
                 });
             });
 
-        if should_disconnect {
-            self.disconnect();
-            return;
+        if submit_requested && !is_connecting {
+            self.start_connection(ctx);
+        }
+    }
+
+    fn render_remote_desktop(&mut self, ctx: &egui::Context) {
+        // Intercept local fullscreen toggle shortcuts (F11 or Ctrl+Alt+F) before forwarding
+        let toggle_fs_shortcut = ctx.input(|i| {
+            i.key_pressed(egui::Key::F11)
+                || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
+        });
+        if toggle_fs_shortcut {
+            self.set_fullscreen(ctx, !self.is_fullscreen);
         }
 
-        // Update texture if a new frame arrived
+        let mut should_disconnect = false;
+        let mut toggle_fullscreen = false;
+
+        // Windowed top bar (hidden completely in full-screen mode)
+        if !self.is_fullscreen {
+            egui::TopBottomPanel::top("rdp_top_bar")
+                .exact_height(36.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_RAIL)
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .inner_margin(Margin::symmetric(12, 4)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        draw_status_dot(ui, SEMANTIC_LIVE);
+                        if let Some(ref session) = self.session {
+                            ui.label(
+                                RichText::new(&session.active_addr)
+                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{}",
+                                    session.desktop_width, session.desktop_height
+                                ))
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                            );
+                        }
+
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Disconnect")
+                                                .size(12.0)
+                                                .color(SEMANTIC_ERR_TEXT),
+                                        )
+                                        .fill(SEMANTIC_ERR_BG)
+                                        .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    should_disconnect = true;
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Full screen").size(12.0),
+                                        )
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    toggle_fullscreen = true;
+                                }
+                            },
+                        );
+                    });
+                });
+        }
+
+        // Update GPU texture when a new decoded frame arrives
         let latest_frame = self
             .session
             .as_mut()
@@ -479,6 +856,19 @@ impl RdpClientApp {
             }
         }
 
+        // Remote desktop canvas
+        let mut pointer_over_fullscreen_bar = false;
+        if self.is_fullscreen {
+            let pointer_y = ctx.input(|i| i.pointer.hover_pos().map(|p| p.y));
+            if let Some(y) = pointer_y {
+                if y <= 10.0 {
+                    self.fullscreen_bar_visible = true;
+                } else if !self.fullscreen_bar_pinned && y > 48.0 {
+                    self.fullscreen_bar_visible = false;
+                }
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
@@ -486,7 +876,12 @@ impl RdpClientApp {
                     ui.centered_and_justified(|ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Waiting for initial remote desktop frame...");
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Waiting for initial remote frame")
+                                    .size(13.0)
+                                    .color(TEXT_SECONDARY),
+                            );
                         });
                     });
                     return;
@@ -497,13 +892,13 @@ impl RdpClientApp {
                 let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
                 let draw_size = tex_size * scale;
 
-                let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-                let image_rect = egui::Rect::from_center_size(rect.center(), draw_size);
+                let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                let image_rect = Rect::from_center_size(rect.center(), draw_size);
 
                 ui.painter().image(
                     tex.id(),
                     image_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
 
@@ -511,16 +906,172 @@ impl RdpClientApp {
                     response.request_focus();
                 }
 
-                self.forward_input_events(ctx, image_rect, tex_size, response.has_focus());
+                // Render Windows-RDP-style floating top connection bar in fullscreen mode
+                if self.is_fullscreen {
+                    let (bar_hovered, bar_disconnect, bar_windowed) =
+                        self.render_fullscreen_connection_bar(ctx);
+                    pointer_over_fullscreen_bar = bar_hovered;
+                    if bar_disconnect {
+                        should_disconnect = true;
+                    }
+                    if bar_windowed {
+                        toggle_fullscreen = true;
+                    }
+                }
+
+                if !pointer_over_fullscreen_bar {
+                    self.forward_input_events(
+                        ctx,
+                        image_rect,
+                        tex_size,
+                        response.has_focus(),
+                        toggle_fs_shortcut,
+                    );
+                }
             });
+
+        if toggle_fullscreen {
+            self.set_fullscreen(ctx, !self.is_fullscreen);
+        }
+        if should_disconnect {
+            self.disconnect(ctx);
+        }
+    }
+
+    /// Windows-RDP-style centered floating top connection bar for fullscreen mode.
+    /// Returns `(is_bar_hovered, clicked_disconnect, clicked_windowed)`.
+    fn render_fullscreen_connection_bar(&mut self, ctx: &egui::Context) -> (bool, bool, bool) {
+        let mut hovered = false;
+        let mut clicked_disconnect = false;
+        let mut clicked_windowed = false;
+
+        let show_bar = self.fullscreen_bar_pinned || self.fullscreen_bar_visible;
+
+        if !show_bar {
+            // Subtle top-center grab indicator (3px × 96px) so user knows where to hover
+            egui::Area::new(egui::Id::new("rdp_fs_handle"))
+                .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
+                .order(Order::Foreground)
+                .show(ctx, |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(96.0, 8.0), Sense::hover());
+                    let bar_rect =
+                        Rect::from_center_size(Pos2::new(rect.center().x, 2.0), egui::vec2(72.0, 3.0));
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(237, 237, 237, 64),
+                    );
+                    if resp.hovered() {
+                        self.fullscreen_bar_visible = true;
+                        hovered = true;
+                    }
+                });
+            return (hovered, false, false);
+        }
+
+        let area_resp = egui::Area::new(egui::Id::new("rdp_fs_bar"))
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 10,
+                    })
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let pin_label = if self.fullscreen_bar_pinned {
+                                "Pinned"
+                            } else {
+                                "Pin"
+                            };
+                            let mut pin_btn = egui::Button::new(
+                                RichText::new(pin_label).size(12.0).color(
+                                    if self.fullscreen_bar_pinned {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    },
+                                ),
+                            )
+                            .corner_radius(CornerRadius::same(6));
+                            if self.fullscreen_bar_pinned {
+                                pin_btn = pin_btn
+                                    .fill(BG_HOVER)
+                                    .stroke(Stroke::new(1.0, ACCENT_SELECT));
+                            }
+                            if ui.add(pin_btn).clicked() {
+                                self.fullscreen_bar_pinned = !self.fullscreen_bar_pinned;
+                            }
+
+                            ui.add_space(8.0);
+                            draw_status_dot(ui, SEMANTIC_LIVE);
+
+                            if let Some(ref session) = self.session {
+                                ui.label(
+                                    RichText::new(&session.active_addr)
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                        .color(TEXT_PRIMARY),
+                                );
+                            }
+
+                            ui.add_space(12.0);
+
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Windowed").size(12.0))
+                                        .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                clicked_windowed = true;
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Disconnect")
+                                            .size(12.0)
+                                            .color(SEMANTIC_ERR_TEXT),
+                                    )
+                                    .fill(SEMANTIC_ERR_BG)
+                                    .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                clicked_disconnect = true;
+                            }
+                        });
+                    });
+            });
+
+        if area_resp.response.hovered() || area_resp.response.contains_pointer() {
+            hovered = true;
+        }
+
+        (hovered, clicked_disconnect, clicked_windowed)
     }
 
     fn forward_input_events(
         &mut self,
         ctx: &egui::Context,
-        image_rect: egui::Rect,
-        tex_size: egui::Vec2,
+        image_rect: Rect,
+        tex_size: Vec2,
         has_focus: bool,
+        skip_fullscreen_keys: bool,
     ) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -559,6 +1110,9 @@ impl RdpClientApp {
                     repeat,
                     ..
                 } => {
+                    if skip_fullscreen_keys && (key == egui::Key::F11 || key == egui::Key::F) {
+                        continue;
+                    }
                     if has_focus && !repeat {
                         pending.extend(self.translator.on_key(key, pressed));
                     }
@@ -598,7 +1152,7 @@ impl RdpClientApp {
 impl eframe::App for RdpClientApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
-            Self::apply_operate_theme(ctx);
+            Self::apply_graphite_theme(ctx);
             self.theme_applied = true;
         }
 
@@ -607,21 +1161,96 @@ impl eframe::App for RdpClientApp {
             self.start_connection(ctx);
         }
 
-        self.poll_session_events();
+        self.poll_session_events(ctx);
 
         if self.status == ConnectionStatus::Connected {
             self.render_remote_desktop(ctx);
         } else {
-            self.render_connection_screen(ctx);
+            self.render_connection_workspace(ctx);
         }
     }
 }
 
-fn map_pointer(
-    pos: egui::Pos2,
-    image_rect: egui::Rect,
-    tex_size: egui::Vec2,
-) -> Option<(u16, u16)> {
+fn draw_group_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(13.0).color(TEXT_PRIMARY));
+            ui.add_space(12.0);
+            add_contents(ui);
+        });
+}
+
+fn draw_section_caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(TEXT_MUTED));
+}
+
+fn draw_meta_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).size(12.0).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(FontId::new(12.0, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            );
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn draw_shortcut_row(ui: &mut egui::Ui, keycap: &str, action: &str) {
+    ui.horizontal(|ui| {
+        egui::Frame::new()
+            .fill(BG_RAISED)
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(keycap)
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                );
+            });
+        ui.label(RichText::new(action).size(12.0).color(TEXT_SECONDARY));
+    });
+    ui.add_space(4.0);
+}
+
+fn draw_status_dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn draw_monitor_mark(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+    let stroke = Stroke::new(1.5, color);
+    let screen = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.5, rect.top() + 2.5),
+        Pos2::new(rect.right() - 1.5, rect.bottom() - 5.5),
+    );
+    ui.painter()
+        .rect_stroke(screen, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+    let cx = rect.center().x;
+    ui.painter().line_segment(
+        [Pos2::new(cx, screen.bottom()), Pos2::new(cx, rect.bottom() - 2.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(cx - 4.0, rect.bottom() - 2.0),
+            Pos2::new(cx + 4.0, rect.bottom() - 2.0),
+        ],
+        stroke,
+    );
+}
+
+fn map_pointer(pos: Pos2, image_rect: Rect, tex_size: Vec2) -> Option<(u16, u16)> {
     if !image_rect.contains(pos) || image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
         return None;
     }
@@ -640,14 +1269,14 @@ fn map_pointer(
 pub fn run_gui(args: CliArgs) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rust RDP Client")
-            .with_inner_size([1280.0, 780.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_title("Rust RDP")
+            .with_inner_size([920.0, 620.0])
+            .with_min_inner_size([740.0, 520.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Rust RDP Client",
+        "Rust RDP",
         options,
         Box::new(move |_cc| Ok(Box::new(RdpClientApp::new(&args)))),
     )

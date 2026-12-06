@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- Windows-RDP-style full-screen mode (`--fullscreen`, `"Start in full screen"` toggle, `F11` / `Ctrl+Alt+F` toggle shortcuts, `"Fit monitor"` resolution preset, and an auto-hide/pinnable centered floating connection bar in full screen).
+- Split native desktop launcher layout (248px Graphite left rail with protocol stack & shortcut keycaps + fluid right connection workspace).
+
+### Changed
+- Applied all 9 Unslop passes and Impeccable Operate-mode craft: true Graphite neutral ramp (`#0F0F10` / `#141415` / `#19191B` / `#232325`), strict 4px spacing grid, nested radius math, off-white primary button on dark, flat vector monitor mark, Enter-to-connect submission, and generic RFC placeholder text.
+- Enabled `#![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]` so launching the GUI on Windows no longer spawns a separate terminal console window.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
@@ -16,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated `input.rs` to translate `egui` pointer, wheel, key, and modifier events into IronRDP FastPath scancodes.
 
 ### Fixed
-- Fixed `host:port` strings (e.g. `ww.workspace.abrha.online:20574`) appending `:3389` onto the address instead of extracting the custom port.
+- Fixed `host:port` strings (e.g. `rdp.example.com:20574`) appending `:3389` onto the address instead of extracting the custom port.
 
 ## [0.1.0] - 2026-12-06
 

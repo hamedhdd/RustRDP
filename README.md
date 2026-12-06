@@ -49,5 +49,6 @@ cargo run -- --host 192.168.1.50 --username alice --password "secret" --headless
 | `--width` | — | `1280` | Requested desktop width (min 200) |
 | `--height` | — | `720` | Requested desktop height (min 200) |
 | `--security` | — | `auto` | `nla`, `tls`, or `auto` |
+| `--fullscreen` | — | `false` | Start session directly in full-screen mode |
 | `--headless` | — | `false` | Run without opening a GUI window |
 | `--screenshot` | — | `None` | Save first rendered frame as PNG |
