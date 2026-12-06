@@ -2,18 +2,22 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::core::WriteBuf;
-use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::{DisplayControlPdu, MonitorLayoutEntry};
+use ironrdp::dvc::{encode_dvc_messages, DvcMessage};
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
+use ironrdp::svc::ChannelFlags;
 use ironrdp_tokio::{single_sequence_step, FramedRead, FramedWrite};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::connector::ConnectedSession;
 use crate::error::Result;
+use crate::monitors::{build_display_control_layout, MonitorInfo};
 use crate::renderer::{extract_rgba_region, FrameSnapshot, FrameUpdate, FramebufferSink};
 
 /// Commands sent from the UI/clipboard subsystems into the active RDP session loop.
@@ -21,6 +25,7 @@ use crate::renderer::{extract_rgba_region, FrameSnapshot, FrameUpdate, Framebuff
 pub enum SessionCommand {
     Input(Vec<FastPathInputEvent>),
     Resize { width: u32, height: u32 },
+    SetMonitorLayout(Vec<MonitorInfo>),
 }
 
 /// Runs the active RDP session loop: decodes incoming server graphics/control PDUs,
@@ -84,6 +89,30 @@ pub async fn run_active_session(
                                 }
                                 Err(err) => {
                                     warn!(error = %err, "failed to encode dynamic resize PDU");
+                                }
+                            }
+                        }
+                    }
+                    SessionCommand::SetMonitorLayout(monitors) => {
+                        if let Some(layout) = build_display_control_layout(&monitors) {
+                            let channel_id = active_stage
+                                .get_dvc::<DisplayControlClient>()
+                                .and_then(|dvc| dvc.channel_id());
+                            if let Some(channel_id) = channel_id {
+                                let pdu: DisplayControlPdu = layout.into();
+                                match encode_dvc_messages(
+                                    channel_id,
+                                    vec![Box::new(pdu) as DvcMessage],
+                                    ChannelFlags::empty(),
+                                ) {
+                                    Ok(svc_msgs) => {
+                                        let frame = active_stage.encode_dvc_messages(svc_msgs)?;
+                                        info!(count = monitors.len(), "sent multi-monitor layout update");
+                                        framed.write_all(&frame).await?;
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "failed to encode multi-monitor layout");
+                                    }
                                 }
                             }
                         }

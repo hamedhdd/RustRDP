@@ -5,6 +5,7 @@ use ironrdp::pdu::rdp::client_info::PerformanceFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RdpClientError, Result};
+use crate::monitors::MonitorInfo;
 
 /// Security protocol preference for the RDP connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -272,6 +273,8 @@ pub struct RdpConfig {
     pub security: SecurityMode,
     pub experience: ExperienceConfig,
     pub resources: LocalResourcesConfig,
+    /// Optional multi-monitor layout sent via MS-RDPEDISP upon connection.
+    pub monitor_layout: Vec<MonitorInfo>,
     pub screenshot: Option<PathBuf>,
 }
 
@@ -290,6 +293,7 @@ impl RdpConfig {
         security: SecurityMode,
         experience: ExperienceConfig,
         mut resources: LocalResourcesConfig,
+        monitor_layout: Vec<MonitorInfo>,
         screenshot: Option<PathBuf>,
     ) -> Result<Self> {
         let (host, port) = parse_host_and_port(raw_host, default_port)?;
@@ -334,6 +338,7 @@ impl RdpConfig {
             security,
             experience,
             resources,
+            monitor_layout,
             screenshot,
         })
     }
@@ -362,6 +367,7 @@ impl RdpConfig {
             args.security,
             args.bandwidth.experience_defaults(),
             LocalResourcesConfig::default(),
+            Vec::new(),
             args.screenshot,
         )
     }

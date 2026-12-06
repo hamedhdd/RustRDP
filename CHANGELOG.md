@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- Windows-App-inspired Devices gallery UI (`Favorites`, `Devices`, `+ Add`, `Settings` left icon rail, search bar, A-Z/Z-A sorting, Grid/List view toggles, collapsible `Remote PCs` grid with procedural cobalt bloom cards, favorite stars, and `...` context menus).
+- Multi-PC profile management (`storage.rs` -> `%APPDATA%\rust-rdp-client\profiles.json`, automatically migrating legacy `last_session.json`; passwords are never saved).
+- Full multi-monitor RDP support (`monitors.rs`): Win32 `EnumDisplayMonitors` physical display enumeration, visual monitor arrangement preview, `Single` / `Use all monitors` / `Select specific monitors` modes, and MS-RDPEDISP `DisplayControlMonitorLayout` multi-monitor PDU transmission.
+- `artwork.rs` module generating reusable procedural bloom card textures and crisp vector UI icons.
+
+### Fixed
+- Replaced exclusive `ViewportCommand::Fullscreen(true)` with **Borderless Windowed Fullscreen** (`Decorations(false)` + `OuterPosition` + `InnerSize` across selected monitor bounds) so switching to/from fullscreen never disturbs other open Windows RDP (`mstsc`) windows.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

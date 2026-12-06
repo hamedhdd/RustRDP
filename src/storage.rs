@@ -7,6 +7,7 @@ use tracing::warn;
 use crate::config::{
     BandwidthPreset, ColorDepth, ExperienceConfig, LocalResourcesConfig, SecurityMode,
 };
+use crate::monitors::MonitorMode;
 
 fn default_color_depth() -> ColorDepth {
     ColorDepth::TrueColor32
@@ -16,17 +17,56 @@ fn default_bandwidth() -> BandwidthPreset {
     BandwidthPreset::BroadbandHigh
 }
 
-/// Persisted last-session preferences. Passwords are intentionally excluded.
+fn default_true() -> bool {
+    true
+}
+
+/// Legacy single-session struct kept for one-time automatic migration into `ProfileStore`.
+#[derive(Debug, Clone, Deserialize)]
+struct LegacySavedSession {
+    host: String,
+    port: u16,
+    username: String,
+    domain: String,
+    width: u16,
+    height: u16,
+    #[serde(default)]
+    fit_monitor: bool,
+    #[serde(default = "default_color_depth")]
+    color_depth: ColorDepth,
+    security: SecurityMode,
+    #[serde(default)]
+    start_fullscreen: bool,
+    #[serde(default = "default_bandwidth")]
+    bandwidth: BandwidthPreset,
+    #[serde(default)]
+    experience: ExperienceConfig,
+    #[serde(default)]
+    resources: LocalResourcesConfig,
+}
+
+/// A saved remote PC card in the Devices gallery. Passwords are NEVER persisted.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SavedSession {
+pub struct PcProfile {
+    pub id: String,
+    /// Optional friendly label; falls back to `host` / `host:port` when empty.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub favorite: bool,
     pub host: String,
     pub port: u16,
     pub username: String,
+    #[serde(default)]
     pub domain: String,
     pub width: u16,
     pub height: u16,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub fit_monitor: bool,
+    #[serde(default)]
+    pub monitor_mode: MonitorMode,
+    #[serde(default)]
+    pub selected_monitor_index: usize,
     #[serde(default = "default_color_depth")]
     pub color_depth: ColorDepth,
     pub security: SecurityMode,
@@ -40,8 +80,76 @@ pub struct SavedSession {
     pub resources: LocalResourcesConfig,
 }
 
-/// Returns the platform-appropriate config file path for saving last login info.
-pub fn default_config_path() -> Option<PathBuf> {
+impl PcProfile {
+    /// Creates a new default PC profile with a unique timestamp-based ID.
+    pub fn new_default() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self {
+            id: format!("pc-{nanos}"),
+            name: String::new(),
+            favorite: false,
+            host: String::new(),
+            port: 3389,
+            username: String::new(),
+            domain: String::new(),
+            width: 1920,
+            height: 1080,
+            fit_monitor: true,
+            monitor_mode: MonitorMode::Single,
+            selected_monitor_index: 0,
+            color_depth: ColorDepth::TrueColor32,
+            security: SecurityMode::Auto,
+            start_fullscreen: true,
+            bandwidth: BandwidthPreset::BroadbandHigh,
+            experience: BandwidthPreset::BroadbandHigh.experience_defaults(),
+            resources: LocalResourcesConfig::default(),
+        }
+    }
+
+    /// Label shown on the PC card footer (matches Windows App style).
+    pub fn display_title(&self) -> String {
+        let trimmed_name = self.name.trim();
+        if !trimmed_name.is_empty() {
+            return trimmed_name.to_owned();
+        }
+        let trimmed_host = self.host.trim();
+        if trimmed_host.is_empty() {
+            return "Untitled PC".to_owned();
+        }
+        if trimmed_host.contains(':') || self.port == 3389 {
+            trimmed_host.to_owned()
+        } else {
+            format!("{trimmed_host}:{}", self.port)
+        }
+    }
+}
+
+/// Persisted gallery of saved remote PCs and UI view preferences.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileStore {
+    #[serde(default)]
+    pub profiles: Vec<PcProfile>,
+    #[serde(default = "default_true")]
+    pub sort_asc: bool,
+    #[serde(default = "default_true")]
+    pub grid_view: bool,
+}
+
+impl Default for ProfileStore {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            sort_asc: true,
+            grid_view: true,
+        }
+    }
+}
+
+/// Returns the platform-appropriate config directory for `rust-rdp-client`.
+fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
 
@@ -50,35 +158,75 @@ pub fn default_config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
 
-    base.map(|dir| dir.join("rust-rdp-client").join("last_session.json"))
+    base.map(|dir| dir.join("rust-rdp-client"))
 }
 
-/// Loads the previously saved session info, returning `None` if missing or invalid.
-pub fn load_last_session() -> Option<SavedSession> {
-    let path = default_config_path()?;
-    load_from_path(&path)
+pub fn profiles_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("profiles.json"))
 }
 
-/// Persists non-sensitive session settings (never the password) to disk.
-pub fn save_last_session(session: &SavedSession) {
-    let Some(path) = default_config_path() else {
+/// Loads `ProfileStore`, automatically migrating legacy `last_session.json` if present.
+pub fn load_profiles() -> ProfileStore {
+    if let Some(path) = profiles_path() {
+        if let Some(store) = load_store_from_path(&path) {
+            return store;
+        }
+    }
+
+    // One-time migration from legacy `last_session.json`
+    if let Some(dir) = config_dir() {
+        let legacy_path = dir.join("last_session.json");
+        if let Ok(raw) = fs::read_to_string(&legacy_path) {
+            if let Ok(legacy) = serde_json::from_str::<LegacySavedSession>(&raw) {
+                if !legacy.host.trim().is_empty() {
+                    let mut profile = PcProfile::new_default();
+                    profile.host = legacy.host;
+                    profile.port = legacy.port;
+                    profile.username = legacy.username;
+                    profile.domain = legacy.domain;
+                    profile.width = legacy.width;
+                    profile.height = legacy.height;
+                    profile.fit_monitor = legacy.fit_monitor;
+                    profile.color_depth = legacy.color_depth;
+                    profile.security = legacy.security;
+                    profile.start_fullscreen = legacy.start_fullscreen;
+                    profile.bandwidth = legacy.bandwidth;
+                    profile.experience = legacy.experience;
+                    profile.resources = legacy.resources;
+                    let store = ProfileStore {
+                        profiles: vec![profile],
+                        ..Default::default()
+                    };
+                    save_profiles(&store);
+                    return store;
+                }
+            }
+        }
+    }
+
+    ProfileStore::default()
+}
+
+/// Persists `ProfileStore` (never containing passwords) to disk.
+pub fn save_profiles(store: &ProfileStore) {
+    let Some(path) = profiles_path() else {
         return;
     };
-    if let Err(err) = save_to_path(&path, session) {
-        warn!(error = %err, path = %path.display(), "failed to persist last session");
+    if let Err(err) = save_store_to_path(&path, store) {
+        warn!(error = %err, path = %path.display(), "failed to persist PC profiles");
     }
 }
 
-fn load_from_path(path: &Path) -> Option<SavedSession> {
+fn load_store_from_path(path: &Path) -> Option<ProfileStore> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn save_to_path(path: &Path, session: &SavedSession) -> std::io::Result<()> {
+fn save_store_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(session)
+    let json = serde_json::to_string_pretty(store)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(path, json)
 }
@@ -88,32 +236,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_saved_session_without_password() {
+    fn round_trips_profile_store_without_password() {
         let mut path = std::env::temp_dir();
-        path.push(format!("rust_rdp_test_{}.json", std::process::id()));
+        path.push(format!("rust_rdp_profiles_test_{}.json", std::process::id()));
 
-        let session = SavedSession {
-            host: "rdp.example.com:20574".to_owned(),
-            port: 3389,
-            username: "alice".to_owned(),
-            domain: "CORP".to_owned(),
-            width: 1920,
-            height: 1080,
-            fit_monitor: true,
-            color_depth: ColorDepth::TrueColor32,
-            security: SecurityMode::Auto,
-            start_fullscreen: true,
-            bandwidth: BandwidthPreset::Lan,
-            experience: BandwidthPreset::Lan.experience_defaults(),
-            resources: LocalResourcesConfig::default(),
+        let mut pc = PcProfile::new_default();
+        pc.name = "Workstation".to_owned();
+        pc.host = "rdp.example.com".to_owned();
+        pc.port = 20574;
+        pc.username = "alice".to_owned();
+        pc.favorite = true;
+        pc.monitor_mode = MonitorMode::AllMonitors;
+
+        let store = ProfileStore {
+            profiles: vec![pc],
+            sort_asc: true,
+            grid_view: true,
         };
 
-        save_to_path(&path, &session).expect("save session");
+        save_store_to_path(&path, &store).expect("save store");
         let raw = fs::read_to_string(&path).expect("read json");
         assert!(!raw.contains("password"));
 
-        let loaded = load_from_path(&path).expect("load session");
-        assert_eq!(loaded, session);
+        let loaded = load_store_from_path(&path).expect("load store");
+        assert_eq!(loaded, store);
 
         let _ = fs::remove_file(&path);
     }

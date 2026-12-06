@@ -1,5 +1,6 @@
 #![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 
+mod artwork;
 mod clipboard;
 mod config;
 mod connector;
@@ -7,6 +8,7 @@ mod drive;
 mod error;
 mod gui;
 mod input;
+mod monitors;
 mod network;
 mod renderer;
 mod session;

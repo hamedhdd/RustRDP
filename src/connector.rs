@@ -6,7 +6,8 @@ use ironrdp::connector::{
     BitmapConfig, ClientConnector, Config, ConnectionResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::dvc::DrdynvcClient;
+use ironrdp::displaycontrol::pdu::DisplayControlPdu;
+use ironrdp::dvc::{DrdynvcClient, DvcMessage};
 use ironrdp::pdu::gcc::KeyboardType;
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
@@ -126,12 +127,27 @@ pub async fn connect_rdp(
         info!(share = %share_name, path = %cfg.resources.drive_path, "enabled RDPDR drive redirection");
     }
 
-    // Optional DISP (dynamic display resize via DRDYNVC)
-    if cfg.resources.dynamic_resize {
-        let dvc = DrdynvcClient::new()
-            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    // Optional DISP (dynamic display resize + multi-monitor layout via DRDYNVC)
+    if cfg.resources.dynamic_resize || cfg.monitor_layout.len() > 1 {
+        let initial_monitors = cfg.monitor_layout.clone();
+        let dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(
+            move |_caps| {
+                if initial_monitors.len() > 1 {
+                    if let Some(layout) =
+                        crate::monitors::build_display_control_layout(&initial_monitors)
+                    {
+                        let pdu: DisplayControlPdu = layout.into();
+                        return Ok(vec![Box::new(pdu) as DvcMessage]);
+                    }
+                }
+                Ok(Vec::new())
+            },
+        ));
         connector = connector.with_static_channel(dvc);
-        info!("enabled DISP dynamic display resize channel");
+        info!(
+            monitors = cfg.monitor_layout.len(),
+            "enabled DISP dynamic display / multi-monitor channel"
+        );
     }
 
     // Phase 1: X.224 Connection Request / Confirm

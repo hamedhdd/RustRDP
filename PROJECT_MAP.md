@@ -11,9 +11,11 @@ rust-rdp-client/
 ├── PROJECT_MAP.md      # Living codebase map
 └── src/
     ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
+    ├── artwork.rs      # Procedural cobalt bloom PC card texture & vector UI icon painters
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError enum via thiserror
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
+    ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
     ├── clipboard.rs    # NativeClipboardHost wrapping ironrdp-cliprdr-native WinClipboard
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
@@ -21,8 +23,8 @@ rust-rdp-client/
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
     ├── renderer.rs     # FrameUpdate (Full/Partial dirty-rect), ChannelFramebufferSink, PNG export
     ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP commands
-    ├── storage.rs      # Persists last connection profile (excluding password) to user config dir
-    └── gui.rs          # Tabbed Windows-RDP Operate UI + low-latency partial-update canvas with local PC cursor
+    ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + legacy migration
+    └── gui.rs          # Windows-App Devices gallery, Add/Edit PC editor, borderless multi-monitor fullscreen & canvas
 ```
 
 ## 2. Data & Telemetry Flow
