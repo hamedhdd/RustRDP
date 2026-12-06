@@ -10,17 +10,19 @@ rust-rdp-client/
 ├── CHANGELOG.md        # Keep a Changelog history
 ├── PROJECT_MAP.md      # Living codebase map
 └── src/
-    ├── main.rs         # Composition root: CLI parsing, logging, headless vs GUI orchestration
-    ├── config.rs       # CliArgs & validated RdpConfig (SRP)
+    ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
+    ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError enum via thiserror
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
-    ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities handshake
+    ├── clipboard.rs    # NativeClipboardHost wrapping ironrdp-cliprdr-native WinClipboard
+    ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
+    ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
-    ├── renderer.rs     # FramebufferSink trait, WatchFramebufferSink, and PNG export
-    ├── session.rs      # ActiveStage PDU loop, DecodedImage updates, and graceful shutdown
+    ├── renderer.rs     # FrameUpdate (Full/Partial dirty-rect), ChannelFramebufferSink, PNG export
+    ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP commands
     ├── storage.rs      # Persists last connection profile (excluding password) to user config dir
-    └── gui.rs          # eframe/egui connection launcher & interactive remote desktop canvas
+    └── gui.rs          # Tabbed Windows-RDP Operate UI + low-latency partial-update canvas with local PC cursor
 ```
 
 ## 2. Data & Telemetry Flow

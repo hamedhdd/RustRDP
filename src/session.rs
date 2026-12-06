@@ -1,20 +1,34 @@
+use ironrdp::cliprdr::backend::ClipboardMessage;
+use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::connector::connection_activation::ConnectionActivationState;
+use ironrdp::core::WriteBuf;
+use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
-use ironrdp_tokio::FramedWrite;
+use ironrdp_tokio::{single_sequence_step, FramedRead, FramedWrite};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::connector::ConnectedSession;
 use crate::error::Result;
-use crate::renderer::{FrameSnapshot, FramebufferSink};
+use crate::renderer::{extract_rgba_region, FrameSnapshot, FrameUpdate, FramebufferSink};
 
-/// Runs the active RDP session loop: decodes incoming server graphics/control PDUs
-/// and forwards outgoing client input events.
+/// Commands sent from the UI/clipboard subsystems into the active RDP session loop.
+#[derive(Debug)]
+pub enum SessionCommand {
+    Input(Vec<FastPathInputEvent>),
+    Resize { width: u32, height: u32 },
+}
+
+/// Runs the active RDP session loop: decodes incoming server graphics/control PDUs,
+/// handles dynamic display reactivation, processes clipboard messages, and forwards input.
 pub async fn run_active_session(
     connected: ConnectedSession,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<FastPathInputEvent>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    mut clip_rx: mpsc::UnboundedReceiver<ClipboardMessage>,
     mut sink: Box<dyn FramebufferSink>,
 ) -> Result<()> {
     let ConnectedSession { mut framed, result } = connected;
@@ -23,9 +37,64 @@ pub async fn run_active_session(
     let height = result.desktop_size.height;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, width, height);
     let mut active_stage = ActiveStage::new(result);
+    let mut sent_initial_full_frame = false;
 
     loop {
         tokio::select! {
+            biased;
+
+            // Prioritize local input & control commands for crisp responsiveness
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    info!("command channel closed; shutting down RDP session");
+                    let outputs = active_stage.graceful_shutdown()?;
+                    let _ = handle_outputs(
+                        &mut framed,
+                        &mut image,
+                        outputs,
+                        sink.as_mut(),
+                        &mut sent_initial_full_frame,
+                    )
+                    .await?;
+                    break;
+                };
+
+                match cmd {
+                    SessionCommand::Input(events) => {
+                        let outputs = active_stage.process_fastpath_input(&mut image, &events)?;
+                        if handle_outputs(
+                            &mut framed,
+                            &mut image,
+                            outputs,
+                            sink.as_mut(),
+                            &mut sent_initial_full_frame,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                    }
+                    SessionCommand::Resize { width, height } => {
+                        let (adj_w, adj_h) = MonitorLayoutEntry::adjust_display_size(width, height);
+                        if let Some(res) = active_stage.encode_resize(adj_w, adj_h, None, None) {
+                            match res {
+                                Ok(frame) => {
+                                    info!(width = adj_w, height = adj_h, "sent dynamic display resize request");
+                                    framed.write_all(&frame).await?;
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "failed to encode dynamic resize PDU");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Some(clip_msg) = clip_rx.recv() => {
+                handle_clipboard_message(&mut active_stage, &mut framed, clip_msg).await?;
+            }
+
             pdu_res = framed.read_pdu() => {
                 let (action, payload) = match pdu_res {
                     Ok(pdu) => pdu,
@@ -39,21 +108,15 @@ pub async fn run_active_session(
                 };
 
                 let outputs = active_stage.process(&mut image, action, &payload)?;
-                if handle_outputs(&mut framed, &image, outputs, sink.as_mut()).await? {
-                    break;
-                }
-            }
-
-            maybe_events = input_rx.recv() => {
-                let Some(events) = maybe_events else {
-                    info!("input channel closed; shutting down RDP session");
-                    let outputs = active_stage.graceful_shutdown()?;
-                    let _ = handle_outputs(&mut framed, &image, outputs, sink.as_mut()).await?;
-                    break;
-                };
-
-                let outputs = active_stage.process_fastpath_input(&mut image, &events)?;
-                if handle_outputs(&mut framed, &image, outputs, sink.as_mut()).await? {
+                if handle_outputs(
+                    &mut framed,
+                    &mut image,
+                    outputs,
+                    sink.as_mut(),
+                    &mut sent_initial_full_frame,
+                )
+                .await?
+                {
                     break;
                 }
             }
@@ -63,16 +126,53 @@ pub async fn run_active_session(
     Ok(())
 }
 
-async fn handle_outputs<S>(
+async fn handle_clipboard_message<S>(
+    active_stage: &mut ActiveStage,
     framed: &mut ironrdp_tokio::Framed<S>,
-    image: &DecodedImage,
-    outputs: Vec<ActiveStageOutput>,
-    sink: &mut dyn FramebufferSink,
-) -> Result<bool>
+    msg: ClipboardMessage,
+) -> Result<()>
 where
     S: FramedWrite + Send + Sync,
 {
-    let mut graphics_dirty = false;
+    let svc_messages = {
+        let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() else {
+            return Ok(());
+        };
+
+        match msg {
+            ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
+            ClipboardMessage::SendFormatData(response) => cliprdr.submit_format_data(response),
+            ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
+            ClipboardMessage::Error(err) => {
+                warn!(error = %err, "clipboard backend reported error");
+                return Ok(());
+            }
+        }
+    };
+
+    match svc_messages {
+        Ok(messages) => {
+            let frame = active_stage.process_svc_processor_messages(messages)?;
+            framed.write_all(&frame).await?;
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to encode CLIPRDR message");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_outputs<S>(
+    framed: &mut ironrdp_tokio::Framed<S>,
+    image: &mut DecodedImage,
+    outputs: Vec<ActiveStageOutput>,
+    sink: &mut dyn FramebufferSink,
+    sent_initial_full_frame: &mut bool,
+) -> Result<bool>
+where
+    S: FramedRead + FramedWrite + Send + Sync,
+{
+    let mut dirty_bounds: Option<InclusiveRectangle> = None;
     let mut should_terminate = false;
 
     for output in outputs {
@@ -82,18 +182,44 @@ where
             }
             ActiveStageOutput::GraphicsUpdate(rect) => {
                 debug!(?rect, "graphics update");
-                graphics_dirty = true;
+                dirty_bounds = Some(match dirty_bounds {
+                    None => rect,
+                    Some(prev) => InclusiveRectangle {
+                        left: prev.left.min(rect.left),
+                        top: prev.top.min(rect.top),
+                        right: prev.right.max(rect.right),
+                        bottom: prev.bottom.max(rect.bottom),
+                    },
+                });
             }
             ActiveStageOutput::PointerDefault
             | ActiveStageOutput::PointerHidden
             | ActiveStageOutput::PointerPosition { .. }
             | ActiveStageOutput::PointerBitmap(_) => {
-                graphics_dirty = true;
+                // Local PC cursor is used directly; ignore server pointer software updates.
             }
             ActiveStageOutput::DeactivateAll(mut connection_activation) => {
-                warn!("server requested DeactivateAll (session reactivation not implemented)");
-                let _ = &mut connection_activation;
-                should_terminate = true;
+                info!("server initiated deactivation-reactivation (e.g. resolution change)");
+                let mut buf = WriteBuf::new();
+                loop {
+                    single_sequence_step(framed, &mut *connection_activation, &mut buf).await?;
+                    if let ConnectionActivationState::Finalized { desktop_size, .. } =
+                        connection_activation.state
+                    {
+                        info!(
+                            width = desktop_size.width,
+                            height = desktop_size.height,
+                            "reactivated session with updated desktop size"
+                        );
+                        *image = DecodedImage::new(
+                            PixelFormat::RgbA32,
+                            desktop_size.width,
+                            desktop_size.height,
+                        );
+                        *sent_initial_full_frame = false;
+                        break;
+                    }
+                }
             }
             ActiveStageOutput::Terminate(reason) => {
                 sink.on_terminated(format!("{reason:?}"));
@@ -102,12 +228,36 @@ where
         }
     }
 
-    if graphics_dirty {
-        sink.on_frame(FrameSnapshot {
-            width: image.width(),
-            height: image.height(),
-            rgba: image.data().to_vec(),
-        });
+    if let Some(rect) = dirty_bounds {
+        let full_w = usize::from(image.width());
+        let full_h = usize::from(image.height());
+        let x = usize::from(rect.left).min(full_w.saturating_sub(1));
+        let y = usize::from(rect.top).min(full_h.saturating_sub(1));
+        let right = usize::from(rect.right).min(full_w.saturating_sub(1));
+        let bottom = usize::from(rect.bottom).min(full_h.saturating_sub(1));
+        let w = right.saturating_sub(x) + 1;
+        let h = bottom.saturating_sub(y) + 1;
+
+        let dirty_area = w * h;
+        let total_area = (full_w * full_h).max(1);
+
+        if !*sent_initial_full_frame || dirty_area * 100 >= total_area * 60 {
+            *sent_initial_full_frame = true;
+            sink.on_update(FrameUpdate::Full(FrameSnapshot {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.data().to_vec(),
+            }));
+        } else {
+            let patch = extract_rgba_region(image.data(), full_w, x, y, w, h);
+            sink.on_update(FrameUpdate::Partial {
+                x,
+                y,
+                width: w,
+                height: h,
+                rgba: patch,
+            });
+        }
     }
 
     Ok(should_terminate)

@@ -1,7 +1,9 @@
 #![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 
+mod clipboard;
 mod config;
 mod connector;
+mod drive;
 mod error;
 mod gui;
 mod input;
@@ -11,10 +13,8 @@ mod session;
 mod storage;
 mod tls;
 
-use std::sync::Arc;
-
 use clap::Parser;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -22,7 +22,7 @@ use crate::config::{CliArgs, RdpConfig};
 use crate::connector::connect_rdp;
 use crate::error::Result;
 use crate::gui::run_gui;
-use crate::renderer::{FrameSnapshot, WatchFramebufferSink};
+use crate::renderer::ChannelFramebufferSink;
 use crate::session::run_active_session;
 
 fn init_logging() {
@@ -46,21 +46,22 @@ fn run() -> Result<()> {
         let cfg = RdpConfig::from_cli(args)?;
         info!(host = %cfg.host, port = cfg.port, "starting RDP client in headless mode");
 
-        let (_frame_tx, _frame_rx) = watch::channel::<Option<Arc<FrameSnapshot>>>(None);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (update_tx, _update_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let local = tokio::task::LocalSet::new();
         return local.block_on(&rt, async move {
-            let connected = connect_rdp(&cfg).await?;
-            let sink = Box::new(WatchFramebufferSink::new(
-                _frame_tx,
+            let connected = connect_rdp(&cfg, None).await?;
+            let sink = Box::new(ChannelFramebufferSink::new(
+                update_tx,
                 cfg.screenshot.clone(),
                 None,
             ));
-            run_active_session(connected, input_rx, sink).await
+            run_active_session(connected, cmd_rx, clip_rx, sink).await
         });
     }
 

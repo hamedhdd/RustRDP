@@ -4,7 +4,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::SecurityMode;
+use crate::config::{
+    BandwidthPreset, ColorDepth, ExperienceConfig, LocalResourcesConfig, SecurityMode,
+};
+
+fn default_color_depth() -> ColorDepth {
+    ColorDepth::TrueColor32
+}
+
+fn default_bandwidth() -> BandwidthPreset {
+    BandwidthPreset::BroadbandHigh
+}
 
 /// Persisted last-session preferences. Passwords are intentionally excluded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,9 +27,17 @@ pub struct SavedSession {
     pub height: u16,
     #[serde(default)]
     pub fit_monitor: bool,
+    #[serde(default = "default_color_depth")]
+    pub color_depth: ColorDepth,
     pub security: SecurityMode,
     #[serde(default)]
     pub start_fullscreen: bool,
+    #[serde(default = "default_bandwidth")]
+    pub bandwidth: BandwidthPreset,
+    #[serde(default)]
+    pub experience: ExperienceConfig,
+    #[serde(default)]
+    pub resources: LocalResourcesConfig,
 }
 
 /// Returns the platform-appropriate config file path for saving last login info.
@@ -82,8 +100,12 @@ mod tests {
             width: 1920,
             height: 1080,
             fit_monitor: true,
+            color_depth: ColorDepth::TrueColor32,
             security: SecurityMode::Auto,
             start_fullscreen: true,
+            bandwidth: BandwidthPreset::Lan,
+            experience: BandwidthPreset::Lan.experience_defaults(),
+            resources: LocalResourcesConfig::default(),
         };
 
         save_to_path(&path, &session).expect("save session");

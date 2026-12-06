@@ -1,14 +1,23 @@
+use std::path::PathBuf;
+
+use ironrdp::cliprdr::backend::CliprdrBackendFactory;
+use ironrdp::cliprdr::Cliprdr;
 use ironrdp::connector::{
     BitmapConfig, ClientConnector, Config, ConnectionResult, Credentials, DesktopSize, ServerName,
 };
+use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::dvc::DrdynvcClient;
 use ironrdp::pdu::gcc::KeyboardType;
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
-use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::rdp::client_info::TimezoneInfo;
+use ironrdp::rdpdr::Rdpdr;
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, TokioFramed};
 use tokio::net::TcpStream;
 use tracing::info;
 
-use crate::config::RdpConfig;
+use crate::config::{AudioMode, RdpConfig};
+use crate::drive::LocalDriveBackend;
 use crate::error::Result;
 use crate::network::DirectNetworkClient;
 use crate::tls::{upgrade_to_tls, RdpTlsStream};
@@ -45,23 +54,23 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         ime_file_name: String::new(),
         bitmap: Some(BitmapConfig {
             lossy_compression: true,
-            color_depth: 32,
+            color_depth: cfg.color_depth.bits(),
             codecs: Default::default(),
         }),
         dig_product_id: String::new(),
-        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(), // Protocol string only; no local DLL is loaded
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(), // Protocol identifier string only
         platform: current_platform(),
         hardware_id: None,
         request_data: None,
         autologon: true,
-        enable_audio_playback: false,
-        performance_flags: PerformanceFlags::DISABLE_WALLPAPER
-            | PerformanceFlags::DISABLE_FULLWINDOWDRAG
-            | PerformanceFlags::DISABLE_MENUANIMATIONS,
+        enable_audio_playback: cfg.resources.audio_mode == AudioMode::PlayLocal,
+        performance_flags: cfg.experience.to_performance_flags(),
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        enable_server_pointer: true,
-        pointer_software_rendering: true,
+        // Use the local PC hardware cursor directly (zero latency, no double cursor,
+        // and no framebuffer redraw triggered on mouse movement).
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
     }
 }
 
@@ -75,8 +84,12 @@ fn current_platform() -> MajorPlatformType {
     }
 }
 
-/// Establishes a pure-Rust TCP + X.224 + TLS + CredSSP/NLA + MCS/Capabilities RDP connection.
-pub async fn connect_rdp(cfg: &RdpConfig) -> Result<ConnectedSession> {
+/// Establishes a pure-Rust TCP + X.224 + TLS + CredSSP/NLA + MCS/Capabilities RDP connection
+/// with optional virtual channels (Clipboard, Local Drive, Audio, Dynamic Display Resize).
+pub async fn connect_rdp(
+    cfg: &RdpConfig,
+    clipboard_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
+) -> Result<ConnectedSession> {
     let addr = cfg.socket_addr();
     info!(%addr, "connecting TCP socket to RDP server");
 
@@ -87,6 +100,39 @@ pub async fn connect_rdp(cfg: &RdpConfig) -> Result<ConnectedSession> {
     let mut framed = TokioFramed::new(tcp_stream);
     let connector_config = build_connector_config(cfg);
     let mut connector = ClientConnector::new(connector_config, client_addr);
+
+    // Optional CLIPRDR (clipboard redirection)
+    if cfg.resources.clipboard {
+        if let Some(factory) = clipboard_factory {
+            let cliprdr = Cliprdr::new(factory.build_cliprdr_backend());
+            connector = connector.with_static_channel(cliprdr);
+            info!("enabled CLIPRDR clipboard redirection channel");
+        }
+    }
+
+    // Optional RDPDR (local folder/drive redirection) + required RDPSND companion channel
+    let needs_rdpsnd =
+        cfg.resources.redirect_drive || cfg.resources.audio_mode == AudioMode::PlayLocal;
+    if needs_rdpsnd {
+        connector = connector.with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+    }
+    if cfg.resources.redirect_drive {
+        let drive_root = PathBuf::from(&cfg.resources.drive_path);
+        let share_name = cfg.resources.drive_name.clone();
+        let backend = LocalDriveBackend::new(drive_root);
+        let rdpdr = Rdpdr::new(Box::new(backend), "rust-rdp-client".to_owned())
+            .with_drives(Some(vec![(1, share_name.clone())]));
+        connector = connector.with_static_channel(rdpdr);
+        info!(share = %share_name, path = %cfg.resources.drive_path, "enabled RDPDR drive redirection");
+    }
+
+    // Optional DISP (dynamic display resize via DRDYNVC)
+    if cfg.resources.dynamic_resize {
+        let dvc = DrdynvcClient::new()
+            .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+        connector = connector.with_static_channel(dvc);
+        info!("enabled DISP dynamic display resize channel");
+    }
 
     // Phase 1: X.224 Connection Request / Confirm
     let should_upgrade = connect_begin(&mut framed, &mut connector).await?;

@@ -6,7 +6,8 @@ A 100% pure-Rust Remote Desktop Protocol (RDP) client powered by [IronRDP](https
 
 - **Protocol & Security**: Pure-Rust X.224, MCS, GCC, CredSSP/NLA (`sspi`), TLS (`rustls` via `ironrdp-tls`), and FastPath graphics/input (`ironrdp`).
 - **Async Transport**: Single-threaded `tokio::task::LocalSet` runtime driving `TokioFramed<TlsStream<TcpStream>>` cleanly alongside the `eframe` GUI thread.
-- **Interactive GUI & Input**: Native `eframe`/`egui` connection launcher (supports `host:port`, custom `--port`, masked password with Show/Hide, resolution presets + physical monitor fit, last-login persistence excluding passwords, security mode, inline error banners, and Disconnect/Reconnect) + live RGBA32 remote desktop canvas with hidden local cursor over the remote screen, Windows-RDP-style fullscreen floating bar, and XT Set-1 scancode keyboard/mouse/wheel forwarding.
+- **Interactive GUI & Low-Latency Rendering**: Native `eframe`/`egui` tabbed launcher (`General`, `Display`, `Local resources`, `Experience`) with last-login persistence (excluding passwords), Windows-RDP-style fullscreen floating bar, local PC cursor (zero remote pointer lag), dirty-rect partial GPU texture updates (`set_partial`), mouse-move coalescing, and `opt-level = 2` dependency optimization.
+- **Redirection & Bandwidth Control**: Native Windows clipboard redirection (`CLIPRDR`), local folder/drive redirection (`RDPDR` + `RDPSND`), remote audio routing, dynamic display resize (`DISP`), color depth selection (`32`/`24`/`16`-bit), and Windows RDP bandwidth/experience presets (`LAN`, `Broadband`, `Modem`, `Custom`).
 - **Headless & Screenshot Mode**: Supports `--headless` and `--screenshot <path.png>` for automated verification without opening a GUI window.
 
 ## Prerequisites

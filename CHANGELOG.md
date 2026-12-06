@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- Native Windows clipboard redirection (`CLIPRDR` via `ironrdp-cliprdr-native`) in `clipboard.rs`.
+- Cross-platform pure-Rust local folder/drive redirection (`RDPDR` + companion `RDPSND`) in `drive.rs` with sandboxed path resolution.
+- Dynamic display resize (`DISP` / `DisplayControlClient`) and server `DeactivateAll` reactivation handling in `session.rs`.
+- Windows-RDP-style tabbed launcher (`General`, `Display`, `Local resources`, `Experience`) with bandwidth presets (`Detect automatically`, `LAN`, `High-speed broadband`, `Low-speed broadband`, `Modem 56 Kbps`, `Custom`), individual desktop effect toggles, color depth (`32`/`24`/`16`-bit), and audio playback mode (`Play on this computer`, `Play on remote computer`, `Do not play`).
+
+### Changed
+- Switched to the local PC hardware cursor (`enable_server_pointer: false`, `pointer_software_rendering: false`) to eliminate remote cursor lag and mouse-triggered framebuffer redraws.
+- Replaced full-screen framebuffer copies with dirty-rect partial GPU texture updates (`FrameUpdate::Partial` + `TextureHandle::set_partial`) and per-frame mouse move coalescing.
+- Added `[profile.dev.package."*"] opt-level = 2` in `Cargo.toml` for fast bitmap decoding and UI rendering even in debug builds.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

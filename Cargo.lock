@@ -2171,12 +2171,18 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0652df92d1e6a45455cd55ee37c192b999c4de2d03c997efc561c46847b7dfc"
 dependencies = [
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-core",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
+ "ironrdp-rdpdr",
+ "ironrdp-rdpsnd",
  "ironrdp-session",
+ "ironrdp-svc",
 ]
 
 [[package]]
@@ -2190,6 +2196,31 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-pdu",
  "tracing",
+]
+
+[[package]]
+name = "ironrdp-cliprdr"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebcd186e24e01d93a468b153d42ce71ae4dfd942ae06fccb7b89b0c1767ea589"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-cliprdr-native"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c61d3a6a090154ff3c7f7eaa3a17d7e01c6858edb3a609f37d01d87c1be33cf"
+dependencies = [
+ "ironrdp-cliprdr",
+ "ironrdp-core",
+ "tracing",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -2303,6 +2334,33 @@ dependencies = [
  "tap",
  "thiserror 2.0.21",
  "x509-cert",
+]
+
+[[package]]
+name = "ironrdp-rdpdr"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a65a55c9d5a290b732d30f23b7589079cdc4abc00a57ac127916fdb39a491ea"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-error",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpsnd"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68773246156379212c3c4b433bcebd72a7511016a99d4b21c06b08bee898d355"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]
@@ -3827,6 +3885,7 @@ dependencies = [
  "eframe",
  "image",
  "ironrdp",
+ "ironrdp-cliprdr-native",
  "ironrdp-tls",
  "ironrdp-tokio",
  "serde",
