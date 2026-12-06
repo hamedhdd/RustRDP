@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- `storage.rs` module persisting last connection settings (`host`, `port`, `username`, `domain`, resolution, security, full-screen preference) to `%APPDATA%\rust-rdp-client\last_session.json` (or `$XDG_CONFIG_HOME` / `~/.config`), strictly excluding passwords and auto-focusing the password input on relaunch.
+
+### Changed
+- Full-screen sessions now compute exact physical monitor pixels (`monitor_size * pixels_per_point`, rounded to even RDP dimensions) so full screen fits the current monitor 1:1.
+- Removed the protocol/engine metadata block from the left launcher rail in favor of display monitor info and keyboard shortcuts.
+
+### Fixed
+- Hidden the local OS mouse cursor (`CursorIcon::None`) while hovering over the remote desktop canvas (and restored `CursorIcon::Default` over the floating connection bar and toolbar) to eliminate double cursors.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

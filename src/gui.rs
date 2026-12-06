@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
-    RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    self, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Order,
+    Pos2, Rect, RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Vec2,
+    ViewportCommand,
 };
 use ironrdp::input::Scancode;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -15,6 +16,7 @@ use crate::error::Result;
 use crate::input::InputTranslator;
 use crate::renderer::{FrameSnapshot, WatchFramebufferSink};
 use crate::session::run_active_session;
+use crate::storage::{self, SavedSession};
 
 // Unslop Graphite Dark Neutral Ramp + One Intentional Accent
 const BG_RAIL: Color32 = Color32::from_rgb(15, 15, 16); // #0F0F10
@@ -27,7 +29,7 @@ const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 166); // #A1A1A6
 const TEXT_MUTED: Color32 = Color32::from_rgb(133, 133, 139); // #85858B
 const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(237, 237, 237, 20); // ~8%
 const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(237, 237, 237, 40); // ~16%
-const ACCENT_SELECT: Color32 = Color32::from_rgb(59, 130, 246); // Cobalt selection
+const ACCENT_SELECT: Color32 = Color32::from_rgb(59, 130, 246);
 const SEMANTIC_LIVE: Color32 = Color32::from_rgb(76, 195, 138); // #4CC38A
 const SEMANTIC_WARN: Color32 = Color32::from_rgb(229, 168, 72);
 const SEMANTIC_ERR_BG: Color32 = Color32::from_rgb(42, 22, 24);
@@ -76,30 +78,73 @@ struct ConnectionForm {
 }
 
 impl ConnectionForm {
-    fn from_cli(args: &CliArgs) -> Self {
-        let preset = match (args.width, args.height) {
-            (1280, 720) => ResolutionPreset::Hd720,
-            (1600, 900) => ResolutionPreset::Hd900,
-            (1920, 1080) => ResolutionPreset::Fhd1080,
-            _ => ResolutionPreset::Custom,
+    fn from_cli_and_saved(args: &CliArgs, saved: Option<SavedSession>) -> Self {
+        let mut form = if let Some(s) = saved {
+            let preset = if s.fit_monitor {
+                ResolutionPreset::FitMonitor
+            } else {
+                match (s.width, s.height) {
+                    (1280, 720) => ResolutionPreset::Hd720,
+                    (1600, 900) => ResolutionPreset::Hd900,
+                    (1920, 1080) => ResolutionPreset::Fhd1080,
+                    _ => ResolutionPreset::Custom,
+                }
+            };
+
+            Self {
+                host: s.host,
+                port_text: s.port.to_string(),
+                username: s.username,
+                password: String::new(),
+                show_password: false,
+                domain: s.domain,
+                width_text: s.width.to_string(),
+                height_text: s.height.to_string(),
+                preset,
+                security: s.security,
+                start_fullscreen: s.start_fullscreen,
+            }
+        } else {
+            Self {
+                host: String::new(),
+                port_text: args.port.to_string(),
+                username: String::new(),
+                password: String::new(),
+                show_password: false,
+                domain: String::new(),
+                width_text: args.width.to_string(),
+                height_text: args.height.to_string(),
+                preset: ResolutionPreset::Hd720,
+                security: args.security,
+                start_fullscreen: args.fullscreen,
+            }
         };
 
-        Self {
-            host: args.host.clone().unwrap_or_default(),
-            port_text: args.port.to_string(),
-            username: args.username.clone().unwrap_or_default(),
-            password: args.password.clone().unwrap_or_default(),
-            show_password: false,
-            domain: args.domain.clone().unwrap_or_default(),
-            width_text: args.width.to_string(),
-            height_text: args.height.to_string(),
-            preset,
-            security: args.security,
-            start_fullscreen: args.fullscreen,
+        // Explicit CLI arguments override saved defaults
+        if let Some(ref host) = args.host {
+            form.host = host.clone();
         }
+        if args.port != 3389 {
+            form.port_text = args.port.to_string();
+        }
+        if let Some(ref username) = args.username {
+            form.username = username.clone();
+        }
+        if let Some(ref password) = args.password {
+            form.password = password.clone();
+        }
+        if let Some(ref domain) = args.domain {
+            form.domain = domain.clone();
+        }
+        if args.fullscreen {
+            form.start_fullscreen = true;
+            form.preset = ResolutionPreset::FitMonitor;
+        }
+
+        form
     }
 
-    fn apply_preset(&mut self, preset: ResolutionPreset, monitor_size: Option<Vec2>) {
+    fn apply_preset(&mut self, preset: ResolutionPreset, monitor_px: Option<(u16, u16)>) {
         self.preset = preset;
         match preset {
             ResolutionPreset::Hd720 => {
@@ -115,21 +160,24 @@ impl ConnectionForm {
                 self.height_text = "1080".to_owned();
             }
             ResolutionPreset::FitMonitor => {
-                if let Some(size) = monitor_size {
-                    let w = (size.x.round() as u16).clamp(640, 7680);
-                    let h = (size.y.round() as u16).clamp(480, 4320);
-                    self.width_text = w.to_string();
-                    self.height_text = h.to_string();
-                } else {
-                    self.width_text = "1920".to_owned();
-                    self.height_text = "1080".to_owned();
-                }
+                let (w, h) = monitor_px.unwrap_or((1920, 1080));
+                self.width_text = w.to_string();
+                self.height_text = h.to_string();
             }
             ResolutionPreset::Custom => {}
         }
     }
 
-    fn to_config(&self, monitor_size: Option<Vec2>) -> Result<RdpConfig> {
+    fn sync_monitor_dimensions(&mut self, monitor_px: Option<(u16, u16)>) {
+        if (self.preset == ResolutionPreset::FitMonitor || self.start_fullscreen)
+            && let Some((w, h)) = monitor_px
+        {
+            self.width_text = w.to_string();
+            self.height_text = h.to_string();
+        }
+    }
+
+    fn to_config(&self, monitor_px: Option<(u16, u16)>) -> Result<RdpConfig> {
         let default_port: u16 = self.port_text.trim().parse().map_err(|_| {
             crate::error::RdpClientError::Config(format!(
                 "invalid port '{}'",
@@ -137,30 +185,25 @@ impl ConnectionForm {
             ))
         })?;
 
-        let (width, height) = if self.preset == ResolutionPreset::FitMonitor {
-            if let Some(size) = monitor_size {
-                (
-                    (size.x.round() as u16).clamp(640, 7680),
-                    (size.y.round() as u16).clamp(480, 4320),
-                )
+        // Fullscreen sessions always fit the current monitor's physical pixel resolution
+        let (width, height) =
+            if self.start_fullscreen || self.preset == ResolutionPreset::FitMonitor {
+                monitor_px.unwrap_or((1920, 1080))
             } else {
-                (1920, 1080)
-            }
-        } else {
-            let w: u16 = self.width_text.trim().parse().map_err(|_| {
-                crate::error::RdpClientError::Config(format!(
-                    "invalid width '{}'",
-                    self.width_text.trim()
-                ))
-            })?;
-            let h: u16 = self.height_text.trim().parse().map_err(|_| {
-                crate::error::RdpClientError::Config(format!(
-                    "invalid height '{}'",
-                    self.height_text.trim()
-                ))
-            })?;
-            (w, h)
-        };
+                let w: u16 = self.width_text.trim().parse().map_err(|_| {
+                    crate::error::RdpClientError::Config(format!(
+                        "invalid width '{}'",
+                        self.width_text.trim()
+                    ))
+                })?;
+                let h: u16 = self.height_text.trim().parse().map_err(|_| {
+                    crate::error::RdpClientError::Config(format!(
+                        "invalid height '{}'",
+                        self.height_text.trim()
+                    ))
+                })?;
+                (w, h)
+            };
 
         RdpConfig::build(
             &self.host,
@@ -173,6 +216,20 @@ impl ConnectionForm {
             self.security,
             None,
         )
+    }
+
+    fn to_saved_session(&self, resolved_port: u16, width: u16, height: u16) -> SavedSession {
+        SavedSession {
+            host: self.host.trim().to_owned(),
+            port: resolved_port,
+            username: self.username.trim().to_owned(),
+            domain: self.domain.trim().to_owned(),
+            width,
+            height,
+            fit_monitor: self.preset == ResolutionPreset::FitMonitor || self.start_fullscreen,
+            security: self.security,
+            start_fullscreen: self.start_fullscreen,
+        }
     }
 }
 
@@ -196,6 +253,7 @@ pub struct RdpClientApp {
     prev_modifiers: egui::Modifiers,
     auto_connect: bool,
     theme_applied: bool,
+    initial_focus_done: bool,
     is_fullscreen: bool,
     fullscreen_bar_pinned: bool,
     fullscreen_bar_visible: bool,
@@ -205,9 +263,10 @@ impl RdpClientApp {
     pub fn new(args: &CliArgs) -> Self {
         let auto_connect =
             args.host.is_some() && args.username.is_some() && args.password.is_some();
+        let saved = storage::load_last_session();
 
         Self {
-            form: ConnectionForm::from_cli(args),
+            form: ConnectionForm::from_cli_and_saved(args, saved),
             status: ConnectionStatus::Disconnected,
             session: None,
             texture: None,
@@ -215,6 +274,7 @@ impl RdpClientApp {
             prev_modifiers: egui::Modifiers::NONE,
             auto_connect,
             theme_applied: false,
+            initial_focus_done: false,
             is_fullscreen: false,
             fullscreen_bar_pinned: false,
             fullscreen_bar_visible: true,
@@ -269,18 +329,26 @@ impl RdpClientApp {
             self.is_fullscreen = enabled;
             self.fullscreen_bar_visible = enabled;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enabled));
+            if !enabled {
+                ctx.set_cursor_icon(CursorIcon::Default);
+            }
         }
     }
 
     fn start_connection(&mut self, ctx: &egui::Context) {
-        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-        let cfg = match self.form.to_config(monitor_size) {
+        let monitor_px = detect_physical_monitor_size(ctx);
+        let cfg = match self.form.to_config(monitor_px) {
             Ok(c) => c,
             Err(e) => {
                 self.status = ConnectionStatus::Failed(e.to_string());
                 return;
             }
         };
+
+        // Persist last login details (excluding password)
+        let saved_port = self.form.port_text.trim().parse::<u16>().unwrap_or(cfg.port);
+        let saved = self.form.to_saved_session(saved_port, cfg.width, cfg.height);
+        storage::save_last_session(&saved);
 
         let active_addr = cfg.socket_addr();
         let desktop_width = cfg.width;
@@ -363,6 +431,7 @@ impl RdpClientApp {
         self.texture = None;
         self.status = ConnectionStatus::Disconnected;
         self.set_fullscreen(ctx, false);
+        ctx.set_cursor_icon(CursorIcon::Default);
     }
 
     fn poll_session_events(&mut self, ctx: &egui::Context) {
@@ -391,6 +460,7 @@ impl RdpClientApp {
             self.session = None;
             self.texture = None;
             self.set_fullscreen(ctx, false);
+            ctx.set_cursor_icon(CursorIcon::Default);
             self.status = match maybe_err {
                 Some(err) => ConnectionStatus::Failed(err),
                 None => ConnectionStatus::Disconnected,
@@ -398,10 +468,10 @@ impl RdpClientApp {
         }
     }
 
-    fn render_launcher_rail(&self, ctx: &egui::Context) {
+    fn render_launcher_rail(&self, ctx: &egui::Context, monitor_px: Option<(u16, u16)>) {
         egui::SidePanel::left("launcher_rail")
             .resizable(false)
-            .exact_width(248.0)
+            .exact_width(240.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_RAIL)
@@ -435,13 +505,21 @@ impl RdpClientApp {
                     ui.label(RichText::new(status_text).size(13.0).color(TEXT_PRIMARY));
                 });
 
-                ui.add_space(24.0);
-                draw_section_caption(ui, "Protocol stack");
-                ui.add_space(8.0);
-                draw_meta_row(ui, "Engine", "IronRDP 0.13");
-                draw_meta_row(ui, "Transport", "Rustls TLS");
-                draw_meta_row(ui, "Auth", "CredSSP / NLA");
-                draw_meta_row(ui, "Native libs", "None (pure Rust)");
+                if let Some((mw, mh)) = monitor_px {
+                    ui.add_space(24.0);
+                    draw_section_caption(ui, "Display");
+                    ui.add_space(8.0);
+                    draw_meta_row(ui, "Current monitor", &format!("{mw}×{mh}"));
+                    draw_meta_row(
+                        ui,
+                        "Session mode",
+                        if self.form.start_fullscreen {
+                            "Full screen"
+                        } else {
+                            "Windowed"
+                        },
+                    );
+                }
 
                 ui.add_space(24.0);
                 draw_section_caption(ui, "Shortcuts");
@@ -453,11 +531,17 @@ impl RdpClientApp {
     }
 
     fn render_connection_workspace(&mut self, ctx: &egui::Context) {
-        self.render_launcher_rail(ctx);
+        let monitor_px = detect_physical_monitor_size(ctx);
+        self.form.sync_monitor_dimensions(monitor_px);
 
-        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+        self.render_launcher_rail(ctx, monitor_px);
+
         let is_connecting = self.status == ConnectionStatus::Connecting;
         let mut submit_requested = false;
+        let should_focus_password = !self.initial_focus_done
+            && !self.form.host.is_empty()
+            && !self.form.username.is_empty()
+            && self.form.password.is_empty();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_WORKSPACE).inner_margin(Margin::same(24)))
@@ -603,6 +687,10 @@ impl RdpClientApp {
                                     .hint_text("Password")
                                     .margin(egui::vec2(10.0, 6.0)),
                             );
+                            if should_focus_password {
+                                resp.request_focus();
+                                self.initial_focus_done = true;
+                            }
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit_requested = true;
                             }
@@ -634,7 +722,9 @@ impl RdpClientApp {
                                 (ResolutionPreset::Fhd1080, "1920×1080"),
                                 (ResolutionPreset::FitMonitor, "Fit monitor"),
                             ] {
-                                let selected = self.form.preset == preset;
+                                let selected = self.form.preset == preset
+                                    || (self.form.start_fullscreen
+                                        && preset == ResolutionPreset::FitMonitor);
                                 let mut btn = egui::Button::new(
                                     RichText::new(label)
                                         .size(12.0)
@@ -651,23 +741,29 @@ impl RdpClientApp {
                                         .stroke(Stroke::new(1.0, ACCENT_SELECT));
                                 }
                                 if ui.add_sized([88.0, 28.0], btn).clicked() {
-                                    self.form.apply_preset(preset, monitor_size);
+                                    if preset != ResolutionPreset::FitMonitor {
+                                        self.form.start_fullscreen = false;
+                                    }
+                                    self.form.apply_preset(preset, monitor_px);
                                 }
                             }
                         });
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            let w_resp = ui.add_sized(
-                                [80.0, 32.0],
+                            let locked_to_monitor = self.form.start_fullscreen;
+                            let w_resp = ui.add_enabled(
+                                !locked_to_monitor,
                                 egui::TextEdit::singleline(&mut self.form.width_text)
+                                    .desired_width(64.0)
                                     .font(FontId::new(13.0, FontFamily::Monospace))
                                     .margin(egui::vec2(8.0, 6.0)),
                             );
                             ui.label(RichText::new("×").size(13.0).color(TEXT_MUTED));
-                            let h_resp = ui.add_sized(
-                                [80.0, 32.0],
+                            let h_resp = ui.add_enabled(
+                                !locked_to_monitor,
                                 egui::TextEdit::singleline(&mut self.form.height_text)
+                                    .desired_width(64.0)
                                     .font(FontId::new(13.0, FontFamily::Monospace))
                                     .margin(egui::vec2(8.0, 6.0)),
                             );
@@ -676,12 +772,16 @@ impl RdpClientApp {
                             }
 
                             ui.add_space(16.0);
-                            ui.checkbox(
+                            let fs_resp = ui.checkbox(
                                 &mut self.form.start_fullscreen,
                                 RichText::new("Start in full screen")
                                     .size(13.0)
                                     .color(TEXT_PRIMARY),
                             );
+                            if fs_resp.changed() && self.form.start_fullscreen {
+                                self.form
+                                    .apply_preset(ResolutionPreset::FitMonitor, monitor_px);
+                            }
                         });
 
                         ui.add_space(12.0);
@@ -856,14 +956,14 @@ impl RdpClientApp {
             }
         }
 
-        // Remote desktop canvas
+        // Fullscreen floating bar hover reveal logic
         let mut pointer_over_fullscreen_bar = false;
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         if self.is_fullscreen {
-            let pointer_y = ctx.input(|i| i.pointer.hover_pos().map(|p| p.y));
-            if let Some(y) = pointer_y {
-                if y <= 10.0 {
+            if let Some(pos) = pointer_pos {
+                if pos.y <= 10.0 {
                     self.fullscreen_bar_visible = true;
-                } else if !self.fullscreen_bar_pinned && y > 48.0 {
+                } else if !self.fullscreen_bar_pinned && pos.y > 48.0 {
                     self.fullscreen_bar_visible = false;
                 }
             }
@@ -873,6 +973,7 @@ impl RdpClientApp {
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let Some(tex) = self.texture.as_ref() else {
+                    ctx.set_cursor_icon(CursorIcon::Default);
                     ui.centered_and_justified(|ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -919,6 +1020,14 @@ impl RdpClientApp {
                     }
                 }
 
+                // Hide the local host cursor over the remote canvas so only the remote cursor appears
+                let pointer_in_canvas = pointer_pos.is_some_and(|p| image_rect.contains(p));
+                if pointer_in_canvas && !pointer_over_fullscreen_bar {
+                    ctx.set_cursor_icon(CursorIcon::None);
+                } else {
+                    ctx.set_cursor_icon(CursorIcon::Default);
+                }
+
                 if !pointer_over_fullscreen_bar {
                     self.forward_input_events(
                         ctx,
@@ -948,15 +1057,16 @@ impl RdpClientApp {
         let show_bar = self.fullscreen_bar_pinned || self.fullscreen_bar_visible;
 
         if !show_bar {
-            // Subtle top-center grab indicator (3px × 96px) so user knows where to hover
             egui::Area::new(egui::Id::new("rdp_fs_handle"))
                 .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
                 .order(Order::Foreground)
                 .show(ctx, |ui| {
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(96.0, 8.0), Sense::hover());
-                    let bar_rect =
-                        Rect::from_center_size(Pos2::new(rect.center().x, 2.0), egui::vec2(72.0, 3.0));
+                    let bar_rect = Rect::from_center_size(
+                        Pos2::new(rect.center().x, 2.0),
+                        egui::vec2(72.0, 3.0),
+                    );
                     ui.painter().rect_filled(
                         bar_rect,
                         CornerRadius::same(2),
@@ -1169,6 +1279,18 @@ impl eframe::App for RdpClientApp {
             self.render_connection_workspace(ctx);
         }
     }
+}
+
+/// Computes the current monitor's physical pixel resolution (accounting for OS DPI scaling)
+/// rounded to even dimensions as required by RDP servers.
+fn detect_physical_monitor_size(ctx: &egui::Context) -> Option<(u16, u16)> {
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let logical = ctx.input(|i| i.viewport().monitor_size)?;
+    let raw_w = (logical.x * ppp).round() as u16;
+    let raw_h = (logical.y * ppp).round() as u16;
+    let w = (raw_w & !1).clamp(640, 7680);
+    let h = (raw_h & !1).clamp(480, 4320);
+    Some((w, h))
 }
 
 fn draw_group_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {

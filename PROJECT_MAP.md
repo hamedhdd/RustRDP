@@ -19,6 +19,7 @@ rust-rdp-client/
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
     ├── renderer.rs     # FramebufferSink trait, WatchFramebufferSink, and PNG export
     ├── session.rs      # ActiveStage PDU loop, DecodedImage updates, and graceful shutdown
+    ├── storage.rs      # Persists last connection profile (excluding password) to user config dir
     └── gui.rs          # eframe/egui connection launcher & interactive remote desktop canvas
 ```
 

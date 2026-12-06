@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{RdpClientError, Result};
 
 /// Security protocol preference for the RDP connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SecurityMode {
     /// Network Level Authentication (CredSSP over TLS).
     Nla,

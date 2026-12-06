@@ -8,6 +8,7 @@ mod input;
 mod network;
 mod renderer;
 mod session;
+mod storage;
 mod tls;
 
 use std::sync::Arc;
