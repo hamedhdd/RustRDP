@@ -47,7 +47,7 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         },
         domain: cfg.domain.clone(),
         client_build: 0,
-        client_name: "rust-rdp-client".to_owned(),
+        client_name: "RustRDP".to_owned(),
         keyboard_type: KeyboardType::IbmEnhanced,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
@@ -125,7 +125,7 @@ pub async fn connect_rdp(
         let drive_root = PathBuf::from(&cfg.resources.drive_path);
         let share_name = cfg.resources.drive_name.clone();
         let backend = LocalDriveBackend::new(drive_root);
-        let rdpdr = Rdpdr::new(Box::new(backend), "rust-rdp-client".to_owned())
+        let rdpdr = Rdpdr::new(Box::new(backend), "RustRDP".to_owned())
             .with_drives(Some(vec![(1, share_name.clone())]));
         connector = connector.with_static_channel(rdpdr);
         info!(share = %share_name, path = %cfg.resources.drive_path, "enabled RDPDR drive redirection");

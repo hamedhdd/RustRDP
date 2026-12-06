@@ -39,8 +39,8 @@ fn main() {
     install_crash_reporter();
 
     if let Err(err) = run() {
-        let msg = format!("Rust RDP could not start:\n\n{err}");
-        error!(error = %err, "rust-rdp-client exited with error");
+        let msg = format!("RustRDP could not start:\n\n{err}");
+        error!(error = %err, "RustRDP exited with error");
         report_fatal_error(&msg);
         std::process::exit(1);
     }
@@ -48,7 +48,7 @@ fn main() {
 
 fn install_crash_reporter() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("Rust RDP encountered an unexpected error:\n\n{info}");
+        let msg = format!("RustRDP encountered an unexpected error:\n\n{info}");
         report_fatal_error(&msg);
     }));
 }
@@ -66,7 +66,7 @@ fn report_fatal_error(message: &str) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let title: Vec<u16> = "Rust RDP — Error\0".encode_utf16().collect();
+        let title: Vec<u16> = "RustRDP — Error\0".encode_utf16().collect();
         let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
         unsafe {
             MessageBoxW(

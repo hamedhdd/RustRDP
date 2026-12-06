@@ -9,6 +9,7 @@ use ironrdp::input::Scancode;
 use tokio::sync::mpsc;
 use tracing::info;
 
+use crate::artwork::load_app_icon;
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
@@ -84,7 +85,7 @@ impl ActiveSessionWindow {
         Self {
             profile_id,
             viewport_id,
-            title: format!("{display_title} — Rust RDP"),
+            title: format!("{display_title} — RustRDP"),
             status: SessionWindowStatus::Connecting,
             cmd_tx,
             framebuffer,
@@ -178,6 +179,7 @@ impl ActiveSessionWindow {
     fn build_viewport_builder(&self, ppp: f32) -> ViewportBuilder {
         let mut builder = ViewportBuilder::default()
             .with_title(&self.title)
+            .with_icon(load_app_icon())
             .with_min_inner_size(Vec2::new(640.0, 420.0));
 
         if self.is_fullscreen {

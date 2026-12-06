@@ -148,8 +148,7 @@ impl Default for ProfileStore {
     }
 }
 
-/// Returns the platform-appropriate config directory for `rust-rdp-client`.
-fn config_dir() -> Option<PathBuf> {
+fn base_config_root() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
 
@@ -158,14 +157,19 @@ fn config_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
 
-    base.map(|dir| dir.join("rust-rdp-client"))
+    base
+}
+
+/// Returns the platform-appropriate config directory for `RustRDP`.
+fn config_dir() -> Option<PathBuf> {
+    base_config_root().map(|dir| dir.join("RustRDP"))
 }
 
 pub fn profiles_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("profiles.json"))
 }
 
-/// Loads `ProfileStore`, automatically migrating legacy `last_session.json` if present.
+/// Loads `ProfileStore`, automatically migrating legacy `rust-rdp-client` profiles or `last_session.json`.
 pub fn load_profiles() -> ProfileStore {
     if let Some(path) = profiles_path() {
         if let Some(store) = load_store_from_path(&path) {
@@ -173,9 +177,15 @@ pub fn load_profiles() -> ProfileStore {
         }
     }
 
-    // One-time migration from legacy `last_session.json`
-    if let Some(dir) = config_dir() {
-        let legacy_path = dir.join("last_session.json");
+    // One-time migration from previous `rust-rdp-client` config directory
+    if let Some(legacy_dir) = base_config_root().map(|d| d.join("rust-rdp-client")) {
+        let old_profiles = legacy_dir.join("profiles.json");
+        if let Some(store) = load_store_from_path(&old_profiles) {
+            save_profiles(&store);
+            return store;
+        }
+
+        let legacy_path = legacy_dir.join("last_session.json");
         if let Ok(raw) = fs::read_to_string(&legacy_path) {
             if let Ok(legacy) = serde_json::from_str::<LegacySavedSession>(&raw) {
                 if !legacy.host.trim().is_empty() {

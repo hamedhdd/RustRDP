@@ -1,3 +1,4 @@
 /target/
 *.png
+!assets/icon_256.png
 .env

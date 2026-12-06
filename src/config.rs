@@ -223,9 +223,9 @@ impl Default for LocalResourcesConfig {
 /// All connection fields are optional when launching the interactive GUI.
 #[derive(Debug, Parser)]
 #[command(
-    name = "rust-rdp-client",
+    name = "RustRDP",
     version,
-    about = "Pure-Rust RDP client without Windows mstsc libraries"
+    about = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 )]
 pub struct CliArgs {
     /// Target RDP server hostname, IP, or `host:port`.

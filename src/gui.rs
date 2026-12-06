@@ -7,7 +7,7 @@ use tracing::error;
 
 use crate::artwork::{
     create_pc_card_texture, draw_dots_icon, draw_gear_icon, draw_grid_icon, draw_list_icon,
-    draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
+    draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon, load_app_icon,
 };
 use crate::clipboard::NativeClipboardHost;
 use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
@@ -1940,7 +1940,8 @@ pub fn run_gui(args: CliArgs) -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rust RDP")
+            .with_title("RustRDP")
+            .with_icon(load_app_icon())
             .with_inner_size([1120.0, 680.0])
             .with_min_inner_size([780.0, 520.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -1952,7 +1953,7 @@ pub fn run_gui(args: CliArgs) -> Result<()> {
     };
 
     eframe::run_native(
-        "Rust RDP",
+        "RustRDP",
         options,
         Box::new(move |_cc| Ok(Box::new(RdpClientApp::new(&args)))),
     )

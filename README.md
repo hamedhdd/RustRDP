@@ -1,6 +1,6 @@
-# rust-rdp-client
+# RustRDP
 
-A 100% pure-Rust Remote Desktop Protocol (RDP) client powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, and `eframe`/`egui`. It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
+A 100% pure-Rust Remote Desktop Protocol (RDP) client (`RustRDP.exe`) powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, and `eframe`/`wgpu`. It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
 
 ## Architecture Overview
 

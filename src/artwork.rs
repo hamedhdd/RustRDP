@@ -1,9 +1,28 @@
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle,
-    TextureOptions,
+    self, Color32, ColorImage, CornerRadius, IconData, Pos2, Rect, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions,
 };
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
+
+/// Loads the embedded 256×256 transparent PNG app icon for native window titlebars & taskbar.
+pub fn load_app_icon() -> Arc<IconData> {
+    match image::load_from_memory(APP_ICON_PNG) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            Arc::new(IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            })
+        }
+        Err(_) => Arc::new(IconData::default()),
+    }
+}
 
 /// Generates a crisp procedural Windows-11-inspired layered cobalt bloom ribbon texture
 /// once on startup for Remote PC cards.
