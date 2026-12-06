@@ -19,6 +19,7 @@ rust-rdp-client/
     ├── artwork.rs      # Procedural cobalt bloom PC card texture & vector UI icon painters
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError enum via thiserror
+    ├── graphics.rs     # Multi-tier graphics probe & fallback: wgpu (DX12/Vulkan/WARP) -> pure-Rust CPU GDI software backend
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
@@ -46,12 +47,14 @@ rust-rdp-client/
    - Reads server PDUs via `framed.read_pdu()` -> `ActiveStage::process` -> updates `DecodedImage` (`PixelFormat::RgbA32`).
    - Publishes `FrameSnapshot` to `FramebufferSink` (`WatchFramebufferSink`).
    - Receives `FastPathInputEvent` batches from `mpsc::UnboundedReceiver` -> `ActiveStage::process_fastpath_input` -> writes encoded frames to server.
-4. **Presentation (`gui.rs` / `renderer.rs`)**:
-   - `WatchFramebufferSink` updates `watch::Sender<Option<Arc<FrameSnapshot>>>` and optionally saves PNG (`--screenshot`).
-   - `RdpWindowApp` wakes on `RdpUiEvent::FrameUpdated`, converts RGBA32 to `0x00RRGGBB` `u32`, and presents via `softbuffer::Surface`.
+4. **Presentation (`graphics.rs` / `gui.rs` / `session_window.rs` / `renderer.rs`)**:
+   - `graphics.rs` probes `wgpu` (DirectX 12 / Vulkan / WARP, restricted to DX12 inside `SM_REMOTESESSION`) before event-loop creation, and automatically falls back to `egui_software_backend` + `softbuffer` (pure-Rust CPU GDI) with a one-shot relaunch safety net if no GPU/WARP surface is available.
+   - `SharedFramebufferSink` coalesces dirty rects in-place so the UI uploads at most one `set_partial` texture update per VSync.
+   - Active RDP sessions render in separate native OS windows (`ViewportClass::Immediate`) on GPU/WARP or embedded windows / full-screen areas (`ViewportClass::Embedded`) on the CPU GDI fallback.
    - Window keyboard/mouse events pass through `InputTranslator` -> `mpsc::UnboundedSender`.
 
 ## 3. CLI & Interface Contract
 
-- Binary: `rust-rdp-client`
+- Binary: `RustRDP` (`target/release/RustRDP.exe`)
+- Environment Overrides: `RUSTRDP_RENDERER=[auto|wgpu|software]`
 - Flags: `--host`, `--port`, `--username`, `--password`, `--domain`, `--width`, `--height`, `--security [auto|nla|tls]`, `--fullscreen`, `--headless`, `--screenshot <PATH>`

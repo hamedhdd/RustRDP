@@ -221,7 +221,7 @@ impl Default for LocalResourcesConfig {
 
 /// Command-line arguments for the pure-Rust RDP client.
 /// All connection fields are optional when launching the interactive GUI.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "RustRDP",
     version,

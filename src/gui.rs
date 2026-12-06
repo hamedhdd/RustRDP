@@ -7,7 +7,7 @@ use tracing::error;
 
 use crate::artwork::{
     create_pc_card_texture, draw_dots_icon, draw_gear_icon, draw_grid_icon, draw_list_icon,
-    draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon, load_app_icon,
+    draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
 };
 use crate::clipboard::NativeClipboardHost;
 use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
@@ -154,10 +154,11 @@ pub struct RdpClientApp {
 
     theme_applied: bool,
     cli_auto_connect: Option<(PcProfile, String)>,
+    graphics_backend_label: String,
 }
 
 impl RdpClientApp {
-    pub fn new(args: &CliArgs) -> Self {
+    pub fn new(args: &CliArgs, graphics_backend_label: String) -> Self {
         let mut store = storage::load_profiles();
         let monitors = enumerate_monitors();
 
@@ -205,6 +206,7 @@ impl RdpClientApp {
             clipboard_host: NativeClipboardHost::new(),
             theme_applied: false,
             cli_auto_connect,
+            graphics_backend_label,
         }
     }
 
@@ -867,15 +869,10 @@ impl RdpClientApp {
                             draw_dots_icon(ui.painter(), dots_rect, TEXT_SECONDARY);
 
                             let popup_id = ui.id().with(("menu", &pc.id));
-                            if dots_resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &dots_resp,
-                                egui::PopupCloseBehavior::CloseOnClick,
-                                |ui| {
+                            egui::Popup::menu(&dots_resp)
+                                .id(popup_id)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .show(|ui| {
                                     ui.set_min_width(148.0);
                                     if is_open {
                                         if ui.button("Focus window").clicked() {
@@ -916,8 +913,7 @@ impl RdpClientApp {
                                     {
                                         action = Some(CardAction::Delete(pc.id.clone()));
                                     }
-                                },
-                            );
+                                });
 
                             ui.painter().rect_stroke(
                                 card_rect,
@@ -1637,6 +1633,24 @@ impl RdpClientApp {
 
         ui.add_space(12.0);
 
+        draw_fluent_card(ui, "Graphics renderer", |ui| {
+            ui.label(
+                RichText::new(&self.graphics_backend_label)
+                    .font(FontId::new(12.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Automatically uses hardware acceleration when available, or CPU software rendering inside GPU-less Remote Desktop sessions.",
+                )
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+            );
+        });
+
+        ui.add_space(12.0);
+
         draw_fluent_card(ui, "Keyboard shortcuts", |ui| {
             draw_shortcut_row(ui, "F11", "Toggle borderless full screen in RDP window");
             draw_shortcut_row(
@@ -1740,10 +1754,9 @@ impl RdpClientApp {
             self.connect_prompt = None;
         }
     }
-}
-
-impl eframe::App for RdpClientApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Renders one complete frame of the Devices gallery and any active RDP sessions.
+    /// Shared by both the GPU (`eframe` / `wgpu`) and CPU GDI (`egui_software_backend`) hosts.
+    pub fn render_frame(&mut self, ctx: &egui::Context) {
         if !self.theme_applied {
             configure_windows11_theme(ctx);
             self.theme_applied = true;
@@ -1756,7 +1769,8 @@ impl eframe::App for RdpClientApp {
         // 1. Always render the Main Windows 11 Devices Gallery window
         self.render_gallery_shell(ctx);
 
-        // 2. Poll and render each active RDP session in its own separate native OS window
+        // 2. Poll and render each active RDP session in its own separate window
+        //    (or embedded window when running on the CPU GDI software fallback)
         let mut still_open = Vec::with_capacity(self.sessions.len());
         for mut session in self.sessions.drain(..) {
             if session.poll_events() && session.render_viewport(ctx) {
@@ -1768,6 +1782,22 @@ impl eframe::App for RdpClientApp {
         if self.sessions.is_empty() {
             self.clipboard_host.detach_session();
         }
+    }
+}
+
+impl eframe::App for RdpClientApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_frame(ctx);
+    }
+}
+
+impl egui_software_backend::App for RdpClientApp {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        _backend: &mut egui_software_backend::SoftwareBackend,
+    ) {
+        self.render_frame(ctx);
     }
 }
 
@@ -1906,56 +1936,9 @@ fn draw_shortcut_row(ui: &mut egui::Ui, keycap: &str, action: &str) {
     ui.add_space(4.0);
 }
 
-/// Launches the interactive Windows 11 Fluent 2 `eframe` GUI window using DirectX 12 (`wgpu`)
-/// with automatic fallback to Windows WARP software rendering for maximum portability across PCs and VMs.
+/// Launches the interactive Windows 11 Fluent 2 GUI using the best available graphics backend:
+/// DirectX 12 / Vulkan / WARP (`wgpu`) when supported, or automatic fallback to the pure-Rust
+/// CPU GDI software renderer inside GPU-less Windows RDP sessions and servers.
 pub fn run_gui(args: CliArgs) -> Result<()> {
-    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
-    wgpu_setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
-        let best = adapters
-            .iter()
-            .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
-            .max_by_key(|a| {
-                let info = a.get_info();
-                let device_rank = match info.device_type {
-                    eframe::wgpu::DeviceType::DiscreteGpu => 4,
-                    eframe::wgpu::DeviceType::IntegratedGpu => 3,
-                    eframe::wgpu::DeviceType::VirtualGpu => 2,
-                    eframe::wgpu::DeviceType::Cpu => 1, // Microsoft Basic Render Driver (WARP)
-                    eframe::wgpu::DeviceType::Other => 0,
-                };
-                let backend_rank = match info.backend {
-                    eframe::wgpu::Backend::Dx12 | eframe::wgpu::Backend::Metal => 3,
-                    eframe::wgpu::Backend::Vulkan => 2,
-                    eframe::wgpu::Backend::Gl => 1,
-                    _ => 0,
-                };
-                (device_rank, backend_rank)
-            })
-            .cloned();
-
-        best.ok_or_else(|| {
-            "No compatible graphics adapter (including WARP software renderer) found".to_owned()
-        })
-    }));
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RustRDP")
-            .with_icon(load_app_icon())
-            .with_inner_size([1120.0, 680.0])
-            .with_min_inner_size([780.0, 520.0]),
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "RustRDP",
-        options,
-        Box::new(move |_cc| Ok(Box::new(RdpClientApp::new(&args)))),
-    )
-    .map_err(|e| crate::error::RdpClientError::Window(e.to_string()))
+    crate::graphics::run_gui_with_fallback(args)
 }

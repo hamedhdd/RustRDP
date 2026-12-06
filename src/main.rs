@@ -6,6 +6,7 @@ mod config;
 mod connector;
 mod drive;
 mod error;
+mod graphics;
 mod gui;
 mod input;
 mod monitors;
@@ -46,8 +47,14 @@ fn main() {
     }
 }
 
+pub(crate) static SUPPRESS_CRASH_DIALOG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn install_crash_reporter() {
     std::panic::set_hook(Box::new(|info| {
+        if SUPPRESS_CRASH_DIALOG.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let msg = format!("RustRDP encountered an unexpected error:\n\n{info}");
         report_fatal_error(&msg);
     }));

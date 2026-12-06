@@ -1,6 +1,6 @@
 [package]
 name = "rust-rdp-client"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 license = "MIT OR Apache-2.0"
@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+egui_software_backend = { version = "0.0.2", default-features = false, features = ["std", "winit"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "gles", "metal"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core", "cliprdr", "rdpdr", "rdpsnd", "displaycontrol", "dvc", "svc", "qoi", "qoiz"] }
 ironrdp-cliprdr-native = "0.4.0"
@@ -45,4 +47,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"

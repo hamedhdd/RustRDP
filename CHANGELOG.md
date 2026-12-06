@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-06
+
+### Added
+- Dedicated `src/graphics.rs` multi-tier graphics backend selector that probes `wgpu` (DirectX 12 / Vulkan / WARP) before event-loop creation and automatically falls back to a **pure-Rust CPU GDI software rasterizer** (`egui_software_backend` + `softbuffer`) when no compatible GPU or DX12 WARP adapter is exposed (such as inside Windows RDP sessions, servers, and headless VMs).
+- Win32 Remote Desktop session detection (`GetSystemMetrics(SM_REMOTESESSION)`) to restrict `wgpu` probing inside RDP sessions to DirectX 12 only (preventing false-positive Vulkan/GL presentation failures) plus a one-shot self-healing relaunch safety net (`RUSTRDP_RENDERER=software`).
+- Embedded viewport rendering path in `src/session_window.rs` (`ViewportClass::Embedded`) so active RDP sessions render seamlessly with full-screen support even when running on the single-window CPU GDI software renderer.
+- Live **Graphics renderer** card in the Settings view displaying the active backend (`DirectX 12`, `WARP software`, or `CPU software · GDI`) and `RUSTRDP_RENDERER=auto|wgpu|software` environment variable override.
+
+### Fixed
+- Fixed `WGPU error: Failed to create wgpu adapter, no suitable adapter found: No compatible graphics adapter (including WARP software renderer) found` when launching `RustRDP.exe` inside a Windows RDP session where `wgpu-hal` filters out the headless `Microsoft Basic Render Driver`.
+- Upgraded `eframe` from `0.31` to `0.33.3` (`wgpu 27.0.1`) with explicit native backends (`dx12`, `vulkan`, `gles`, `metal`) and replaced deprecated `popup_below_widget` / `toggle_popup` calls with `egui::Popup::menu`.
+
 ## [0.9.0] - 2026-12-06
 
 ### Added

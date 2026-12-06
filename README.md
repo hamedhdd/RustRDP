@@ -1,6 +1,6 @@
 # RustRDP
 
-A 100% pure-Rust Remote Desktop Protocol (RDP) client (`RustRDP.exe`) powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, and `eframe`/`wgpu`. It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
+A 100% pure-Rust Remote Desktop Protocol (RDP) client (`RustRDP.exe`) powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, `eframe`/`wgpu`, and a built-in pure-Rust CPU GDI fallback (`egui_software_backend` + `softbuffer`). It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
 
 ## Architecture Overview
 
@@ -24,7 +24,7 @@ cargo build --release
 cargo test
 ```
 
-> **Portable Single-File Release**: `.cargo/config.toml` enables `+crt-static` and `eframe` uses `wgpu` (DirectX 12 + Windows WARP software fallback), so `target\release\rust-rdp-client.exe` runs on any Windows 10/11 PC or VM with zero VC++ Redistributable or OpenGL driver requirements. Any fatal startup error is displayed via a native Windows dialog and logged to `%APPDATA%\rust-rdp-client\last_error.log`.
+> **Portable Single-File Release & RDP-Safe Rendering**: `.cargo/config.toml` enables `+crt-static` (zero VC++ Redistributable dependency) and `src/graphics.rs` automatically probes DirectX 12 / Vulkan / WARP (`wgpu`) and falls back seamlessly to a pure-Rust CPU GDI software rasterizer (`egui_software_backend` + `softbuffer`, requiring zero DirectX/OpenGL/GPU drivers) when launched inside a Windows RDP session or headless VM. Override anytime via `RUSTRDP_RENDERER=auto|wgpu|software`. Output binary: `target\release\RustRDP.exe`. Fatal startup errors are shown via a native Windows dialog and logged to `%APPDATA%\RustRDP\last_error.log`.
 
 > **Note on `Cargo.lock`**: The included `Cargo.lock` pins `picky-krb` to `0.11.0` to maintain compatibility between `sspi 0.16.1` and `ironrdp 0.13.0` on Rust 1.88.0.
 
