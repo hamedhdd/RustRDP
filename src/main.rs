@@ -26,7 +26,7 @@ use crate::config::{CliArgs, RdpConfig};
 use crate::connector::connect_rdp;
 use crate::error::Result;
 use crate::gui::run_gui;
-use crate::renderer::ChannelFramebufferSink;
+use crate::renderer::{SharedFramebuffer, SharedFramebufferSink};
 use crate::session::run_active_session;
 
 fn init_logging() {
@@ -50,7 +50,7 @@ fn run() -> Result<()> {
         let cfg = RdpConfig::from_cli(args)?;
         info!(host = %cfg.host, port = cfg.port, "starting RDP client in headless mode");
 
-        let (update_tx, _update_rx) = mpsc::unbounded_channel();
+        let fb = SharedFramebuffer::new();
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
 
@@ -60,11 +60,7 @@ fn run() -> Result<()> {
         let local = tokio::task::LocalSet::new();
         return local.block_on(&rt, async move {
             let connected = connect_rdp(&cfg, None).await?;
-            let sink = Box::new(ChannelFramebufferSink::new(
-                update_tx,
-                cfg.screenshot.clone(),
-                None,
-            ));
+            let sink = Box::new(SharedFramebufferSink::new(fb, cfg.screenshot.clone(), None));
             run_active_session(connected, cmd_rx, clip_rx, sink).await
         });
     }

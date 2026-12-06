@@ -9,7 +9,7 @@ use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::DisplayControlPdu;
 use ironrdp::dvc::{DrdynvcClient, DvcMessage};
 use ironrdp::pdu::gcc::KeyboardType;
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType};
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -54,9 +54,13 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         keyboard_layout: 0x0409, // US English
         ime_file_name: String::new(),
         bitmap: Some(BitmapConfig {
-            lossy_compression: true,
+            lossy_compression: cfg.experience.lossy_compression,
             color_depth: cfg.color_depth.bits(),
-            codecs: Default::default(),
+            codecs: if cfg.experience.remotefx {
+                client_codecs_capabilities(&[]).unwrap_or_default()
+            } else {
+                client_codecs_capabilities(&["remotefx:off"]).unwrap_or_default()
+            },
         }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(), // Protocol identifier string only

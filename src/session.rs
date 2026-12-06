@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use crate::connector::ConnectedSession;
 use crate::error::Result;
 use crate::monitors::{build_display_control_layout, MonitorInfo};
-use crate::renderer::{extract_rgba_region, FrameSnapshot, FrameUpdate, FramebufferSink};
+use crate::renderer::{DirtyRect, FramebufferSink};
 
 /// Commands sent from the UI/clipboard subsystems into the active RDP session loop.
 #[derive(Debug)]
@@ -267,26 +267,19 @@ where
         let w = right.saturating_sub(x) + 1;
         let h = bottom.saturating_sub(y) + 1;
 
-        let dirty_area = w * h;
-        let total_area = (full_w * full_h).max(1);
-
-        if !*sent_initial_full_frame || dirty_area * 100 >= total_area * 60 {
+        let dirty = if !*sent_initial_full_frame {
             *sent_initial_full_frame = true;
-            sink.on_update(FrameUpdate::Full(FrameSnapshot {
-                width: image.width(),
-                height: image.height(),
-                rgba: image.data().to_vec(),
-            }));
+            None
         } else {
-            let patch = extract_rgba_region(image.data(), full_w, x, y, w, h);
-            sink.on_update(FrameUpdate::Partial {
+            Some(DirtyRect {
                 x,
                 y,
                 width: w,
                 height: h,
-                rgba: patch,
-            });
-        }
+            })
+        };
+
+        sink.on_region(image.width(), image.height(), image.data(), dirty);
     }
 
     Ok(should_terminate)

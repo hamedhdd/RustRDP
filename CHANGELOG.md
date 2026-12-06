@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-06
+
+### Added
+- Enabled **RemoteFX (`RLGR3`)**, **QOI**, and **QOIZ** bitmap codecs via `client_codecs_capabilities(&[])` (fixing an empty `BitmapCodecs` list that previously forced legacy uncompressed/RLE bitmaps).
+- Added streaming compression toggles (`RemoteFX / QOI tile compression` and `Allow color subsampling`) in the Experience tab.
+- Added zero-lag coalesced `SharedFramebuffer` (`renderer.rs`) that merges multiple dirty rectangles in-place between VSync intervals and uploads at most once per display refresh using a reusable scratch buffer.
+- Set `[profile.dev.package.ironrdp-graphics]` and `[profile.dev.package.ironrdp-session]` to `opt-level = 3` for fast RemoteFX DWT / YCbCr-to-RGBA decoding even in debug builds.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added

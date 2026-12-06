@@ -52,6 +52,8 @@ impl BandwidthPreset {
                 full_window_drag: true,
                 menu_animations: false,
                 visual_styles: true,
+                remotefx: true,
+                lossy_compression: true,
             },
             Self::BroadbandHigh => ExperienceConfig {
                 desktop_background: false,
@@ -60,6 +62,8 @@ impl BandwidthPreset {
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: true,
+                remotefx: true,
+                lossy_compression: true,
             },
             Self::BroadbandLow => ExperienceConfig {
                 desktop_background: false,
@@ -68,6 +72,8 @@ impl BandwidthPreset {
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: false,
+                remotefx: true,
+                lossy_compression: true,
             },
             Self::Modem => ExperienceConfig {
                 desktop_background: false,
@@ -76,6 +82,8 @@ impl BandwidthPreset {
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: false,
+                remotefx: true,
+                lossy_compression: true,
             },
             Self::Custom => ExperienceConfig::default(),
         }
@@ -134,6 +142,10 @@ impl AudioMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Individual visual performance toggles (Windows RDP Experience tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExperienceConfig {
@@ -143,6 +155,12 @@ pub struct ExperienceConfig {
     pub full_window_drag: bool,
     pub menu_animations: bool,
     pub visual_styles: bool,
+    /// Enable RemoteFX / QOI tile compression codecs for smoother remote streaming.
+    #[serde(default = "default_true")]
+    pub remotefx: bool,
+    /// Allow lossy color subsampling for lower bandwidth and faster updates.
+    #[serde(default = "default_true")]
+    pub lossy_compression: bool,
 }
 
 impl Default for ExperienceConfig {

@@ -21,7 +21,7 @@ rust-rdp-client/
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
     ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
-    ├── renderer.rs     # FrameUpdate (Full/Partial dirty-rect), ChannelFramebufferSink, PNG export
+    ├── renderer.rs     # Zero-lag coalesced SharedFramebuffer (dirty-rect merging, single GPU upload per VSync), PNG export
     ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP commands
     ├── session_window.rs # Separate native OS RDP session viewport (borderless fullscreen, floating bar, input, partial GPU texture)
     ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + legacy migration

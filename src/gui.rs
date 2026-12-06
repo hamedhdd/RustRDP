@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::monitors::{
     combined_bounds, enumerate_monitors, resolve_selected_monitors, MonitorInfo, MonitorMode,
 };
-use crate::renderer::ChannelFramebufferSink;
+use crate::renderer::{SharedFramebuffer, SharedFramebufferSink};
 use crate::session::run_active_session;
 use crate::session_window::{ActiveSessionWindow, SessionEvent, SessionWindowStatus};
 use crate::storage::{self, PcProfile, ProfileStore};
@@ -265,7 +265,7 @@ impl RdpClientApp {
         let start_fullscreen = profile.start_fullscreen || target_monitors.len() > 1;
         let display_title = profile.display_title();
 
-        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let framebuffer = SharedFramebuffer::new();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -291,7 +291,7 @@ impl RdpClientApp {
             target_bounds,
             start_fullscreen,
             cmd_tx,
-            update_rx,
+            framebuffer.clone(),
             event_rx,
         );
         let child_viewport_id = session_window.viewport_id;
@@ -327,8 +327,8 @@ impl RdpClientApp {
                     let notify_redraw: Box<dyn Fn() + Send> = Box::new(move || {
                         repaint_ctx.request_repaint_of(child_viewport_id);
                     });
-                    let sink = Box::new(ChannelFramebufferSink::new(
-                        update_tx,
+                    let sink = Box::new(SharedFramebufferSink::new(
+                        framebuffer,
                         cfg.screenshot.clone(),
                         Some(notify_redraw),
                     ));
@@ -1524,6 +1524,22 @@ impl RdpClientApp {
                                 "Visual styles",
                             )
                             .changed();
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Streaming compression")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut editor.profile.experience.remotefx,
+                            "RemoteFX / QOI tile compression (recommended for smoother motion)",
+                        );
+                        ui.checkbox(
+                            &mut editor.profile.experience.lossy_compression,
+                            "Allow color subsampling for lower bandwidth",
+                        );
                         if changed {
                             editor.profile.bandwidth = BandwidthPreset::Custom;
                         }

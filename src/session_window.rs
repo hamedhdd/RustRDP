@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
     RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
@@ -9,7 +11,7 @@ use tracing::info;
 
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
-use crate::renderer::FrameUpdate;
+use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
 use crate::session::SessionCommand;
 use crate::theme::{
     ACCENT, ACCENT_TEXT, CARD_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG,
@@ -39,7 +41,7 @@ pub struct ActiveSessionWindow {
     pub title: String,
     pub status: SessionWindowStatus,
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    pub update_rx: mpsc::UnboundedReceiver<FrameUpdate>,
+    pub framebuffer: Arc<SharedFramebuffer>,
     pub event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     pub active_addr: String,
     pub desktop_width: u16,
@@ -50,6 +52,7 @@ pub struct ActiveSessionWindow {
     pub start_fullscreen: bool,
 
     rdp_texture: Option<TextureHandle>,
+    upload_scratch: Vec<u8>,
     translator: InputTranslator,
     prev_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u16, u16)>,
@@ -74,7 +77,7 @@ impl ActiveSessionWindow {
         target_bounds: Option<VirtualDesktopBounds>,
         start_fullscreen: bool,
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-        update_rx: mpsc::UnboundedReceiver<FrameUpdate>,
+        framebuffer: Arc<SharedFramebuffer>,
         event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     ) -> Self {
         let viewport_id = ViewportId::from_hash_of(("rdp_session_window", session_seq));
@@ -84,7 +87,7 @@ impl ActiveSessionWindow {
             title: format!("{display_title} — Rust RDP"),
             status: SessionWindowStatus::Connecting,
             cmd_tx,
-            update_rx,
+            framebuffer,
             event_rx,
             active_addr,
             desktop_width,
@@ -94,6 +97,7 @@ impl ActiveSessionWindow {
             target_bounds,
             start_fullscreen,
             rdp_texture: None,
+            upload_scratch: Vec::new(),
             translator: InputTranslator::default(),
             prev_modifiers: egui::Modifiers::NONE,
             last_pointer_sent: None,
@@ -412,40 +416,36 @@ impl ActiveSessionWindow {
                 });
         }
 
-        // Apply all pending dirty-rect partial or full framebuffer updates
-        while let Ok(update) = self.update_rx.try_recv() {
-            match update {
-                FrameUpdate::Full(frame) => {
-                    self.desktop_width = frame.width;
-                    self.desktop_height = frame.height;
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [usize::from(frame.width), usize::from(frame.height)],
-                        &frame.rgba,
-                    );
-                    match self.rdp_texture.as_mut() {
-                        Some(tex) => tex.set(image, TextureOptions::LINEAR),
-                        None => {
-                            self.rdp_texture = Some(ctx.load_texture(
-                                format!("rdp_fb_{:?}", self.viewport_id),
-                                image,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                }
-                FrameUpdate::Partial {
-                    x,
-                    y,
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    if let Some(tex) = self.rdp_texture.as_mut() {
-                        let patch = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                        tex.set_partial([x, y], patch, TextureOptions::LINEAR);
+        // Upload at most ONE coalesced dirty-rect or full frame per VSync (zero allocations after warmup)
+        match self.framebuffer.take_pending_upload(&mut self.upload_scratch) {
+            PendingGpuUpload::Full { width, height } => {
+                self.desktop_width = width;
+                self.desktop_height = height;
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [usize::from(width), usize::from(height)],
+                    &self.upload_scratch,
+                );
+                match self.rdp_texture.as_mut() {
+                    Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                    None => {
+                        self.rdp_texture = Some(ctx.load_texture(
+                            format!("rdp_fb_{:?}", self.viewport_id),
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
                     }
                 }
             }
+            PendingGpuUpload::Partial(rect) => {
+                if let Some(tex) = self.rdp_texture.as_mut() {
+                    let patch = ColorImage::from_rgba_unmultiplied(
+                        [rect.width, rect.height],
+                        &self.upload_scratch,
+                    );
+                    tex.set_partial([rect.x, rect.y], patch, TextureOptions::LINEAR);
+                }
+            }
+            PendingGpuUpload::None => {}
         }
 
         let mut pointer_over_fs_bar = false;
