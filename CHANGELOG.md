@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.8.0] - 2026-12-06
 
 ### Added
+- Configured `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`) to produce a compact (~11.4 MB) standalone single-file release executable (`target/release/rust-rdp-client.exe`).
 - Enabled **RemoteFX (`RLGR3`)**, **QOI**, and **QOIZ** bitmap codecs via `client_codecs_capabilities(&[])` (fixing an empty `BitmapCodecs` list that previously forced legacy uncompressed/RLE bitmaps).
 - Added streaming compression toggles (`RemoteFX / QOI tile compression` and `Allow color subsampling`) in the Experience tab.
 - Added zero-lag coalesced `SharedFramebuffer` (`renderer.rs`) that merges multiple dirty rectangles in-place between VSync intervals and uploads at most once per display refresh using a reusable scratch buffer.
