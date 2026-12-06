@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-06
+
+### Fixed
+- Eliminated `VCRUNTIME140.dll` / VC++ Redistributable dependency by statically linking the MSVC C runtime (`.cargo/config.toml` -> `-C target-feature=+crt-static`).
+- Switched `eframe` from `glow` (OpenGL 2.0+) to `wgpu` (DirectX 12 + automatic Windows WARP software renderer fallback via `native_adapter_selector`) so the standalone `.exe` launches reliably on any Windows PC, VM, or nested RDP session without hardware OpenGL drivers.
+- Added a native Win32 `MessageBoxW` error dialog and `%APPDATA%\rust-rdp-client\last_error.log` crash logger so startup errors or panics never fail silently under `windows_subsystem = "windows"`.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

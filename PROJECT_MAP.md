@@ -4,7 +4,8 @@
 
 ```text
 rust-rdp-client/
-├── Cargo.toml          # Pure-Rust dependencies (ironrdp, rustls, tokio, winit, softbuffer, clap, image)
+├── .cargo/config.toml  # Static CRT (+crt-static) on x86_64-pc-windows-msvc for zero VC++ Redistributable dependency
+├── Cargo.toml          # Pure-Rust dependencies (ironrdp, rustls, tokio, eframe/wgpu, clap, image)
 ├── Cargo.lock          # Locked dependency graph (pins picky-krb 0.11.0 for sspi 0.16.1 compatibility)
 ├── README.md           # Project overview, build instructions, and CLI runbook
 ├── CHANGELOG.md        # Keep a Changelog history

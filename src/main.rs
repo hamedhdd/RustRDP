@@ -36,10 +36,46 @@ fn init_logging() {
 
 fn main() {
     init_logging();
+    install_crash_reporter();
 
     if let Err(err) = run() {
+        let msg = format!("Rust RDP could not start:\n\n{err}");
         error!(error = %err, "rust-rdp-client exited with error");
+        report_fatal_error(&msg);
         std::process::exit(1);
+    }
+}
+
+fn install_crash_reporter() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("Rust RDP encountered an unexpected error:\n\n{info}");
+        report_fatal_error(&msg);
+    }));
+}
+
+fn report_fatal_error(message: &str) {
+    // Persist error to %APPDATA%\rust-rdp-client\last_error.log (or ~/.config/...)
+    if let Some(mut path) = storage::profiles_path() {
+        path.set_file_name("last_error.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, message);
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title: Vec<u16> = "Rust RDP — Error\0".encode_utf16().collect();
+        let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                body.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }
 

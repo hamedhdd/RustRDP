@@ -1906,13 +1906,48 @@ fn draw_shortcut_row(ui: &mut egui::Ui, keycap: &str, action: &str) {
     ui.add_space(4.0);
 }
 
-/// Launches the interactive Windows 11 Fluent 2 `eframe` GUI window.
+/// Launches the interactive Windows 11 Fluent 2 `eframe` GUI window using DirectX 12 (`wgpu`)
+/// with automatic fallback to Windows WARP software rendering for maximum portability across PCs and VMs.
 pub fn run_gui(args: CliArgs) -> Result<()> {
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    wgpu_setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+        let best = adapters
+            .iter()
+            .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+            .max_by_key(|a| {
+                let info = a.get_info();
+                let device_rank = match info.device_type {
+                    eframe::wgpu::DeviceType::DiscreteGpu => 4,
+                    eframe::wgpu::DeviceType::IntegratedGpu => 3,
+                    eframe::wgpu::DeviceType::VirtualGpu => 2,
+                    eframe::wgpu::DeviceType::Cpu => 1, // Microsoft Basic Render Driver (WARP)
+                    eframe::wgpu::DeviceType::Other => 0,
+                };
+                let backend_rank = match info.backend {
+                    eframe::wgpu::Backend::Dx12 | eframe::wgpu::Backend::Metal => 3,
+                    eframe::wgpu::Backend::Vulkan => 2,
+                    eframe::wgpu::Backend::Gl => 1,
+                    _ => 0,
+                };
+                (device_rank, backend_rank)
+            })
+            .cloned();
+
+        best.ok_or_else(|| {
+            "No compatible graphics adapter (including WARP software renderer) found".to_owned()
+        })
+    }));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rust RDP")
             .with_inner_size([1120.0, 680.0])
             .with_min_inner_size([780.0, 520.0]),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
         ..Default::default()
     };
 

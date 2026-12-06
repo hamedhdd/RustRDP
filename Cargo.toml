@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core", "cliprdr", "rdpdr", "rdpsnd", "displaycontrol", "dvc", "svc", "qoi", "qoiz"] }
 ironrdp-cliprdr-native = "0.4.0"
@@ -21,7 +21,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 # Optimize third-party crates (especially ironrdp-graphics RemoteFX/RLE decoding & egui) even in dev builds
 [profile.dev.package."*"]

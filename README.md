@@ -24,6 +24,8 @@ cargo build --release
 cargo test
 ```
 
+> **Portable Single-File Release**: `.cargo/config.toml` enables `+crt-static` and `eframe` uses `wgpu` (DirectX 12 + Windows WARP software fallback), so `target\release\rust-rdp-client.exe` runs on any Windows 10/11 PC or VM with zero VC++ Redistributable or OpenGL driver requirements. Any fatal startup error is displayed via a native Windows dialog and logged to `%APPDATA%\rust-rdp-client\last_error.log`.
+
 > **Note on `Cargo.lock`**: The included `Cargo.lock` pins `picky-krb` to `0.11.0` to maintain compatibility between `sspi 0.16.1` and `ironrdp 0.13.0` on Rust 1.88.0.
 
 ## Usage
