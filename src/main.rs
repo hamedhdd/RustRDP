@@ -12,7 +12,9 @@ mod monitors;
 mod network;
 mod renderer;
 mod session;
+mod session_window;
 mod storage;
+mod theme;
 mod tls;
 
 use clap::Parser;

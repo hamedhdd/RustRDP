@@ -1,49 +1,30 @@
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
-    RichText, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
-    ViewportCommand,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle,
 };
-use ironrdp::input::Scancode;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::error;
 
 use crate::artwork::{
     create_pc_card_texture, draw_dots_icon, draw_gear_icon, draw_grid_icon, draw_list_icon,
     draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
 };
 use crate::clipboard::NativeClipboardHost;
-use crate::config::{
-    AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode,
-};
+use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
 use crate::connector::connect_rdp;
 use crate::error::Result;
-use crate::input::InputTranslator;
 use crate::monitors::{
     combined_bounds, enumerate_monitors, resolve_selected_monitors, MonitorInfo, MonitorMode,
-    VirtualDesktopBounds,
 };
-use crate::renderer::{ChannelFramebufferSink, FrameUpdate};
-use crate::session::{run_active_session, SessionCommand};
+use crate::renderer::ChannelFramebufferSink;
+use crate::session::run_active_session;
+use crate::session_window::{ActiveSessionWindow, SessionEvent, SessionWindowStatus};
 use crate::storage::{self, PcProfile, ProfileStore};
-
-// Graphite Dark Palette matching Windows App Gallery + Unslop Tokens
-const BG_RAIL: Color32 = Color32::from_rgb(14, 14, 15); // #0E0E0F
-const BG_WORKSPACE: Color32 = Color32::from_rgb(26, 26, 28); // #1A1A1C
-const BG_CARD: Color32 = Color32::from_rgb(32, 33, 38); // #202126
-const BG_CARD_FOOTER: Color32 = Color32::from_rgb(30, 32, 38);
-const BG_CARD_FOOTER_HOVER: Color32 = Color32::from_rgb(38, 41, 49);
-const BG_RAISED: Color32 = Color32::from_rgb(38, 39, 43); // #26272B
-const BG_HOVER: Color32 = Color32::from_rgb(48, 50, 56); // #303238
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242); // #F0F0F2
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(164, 166, 173); // #A4A6AD
-const TEXT_MUTED: Color32 = Color32::from_rgb(128, 130, 138); // #80828A
-const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(240, 240, 242, 22);
-const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(240, 240, 242, 46);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(76, 158, 255); // Windows App cobalt accent
-const SEMANTIC_LIVE: Color32 = Color32::from_rgb(76, 195, 138);
-const SEMANTIC_ERR_BG: Color32 = Color32::from_rgb(46, 22, 25);
-const SEMANTIC_ERR_BORDER: Color32 = Color32::from_rgb(138, 48, 54);
-const SEMANTIC_ERR_TEXT: Color32 = Color32::from_rgb(245, 188, 192);
+use crate::theme::{
+    configure_windows11_theme, ACCENT, ACCENT_TEXT, CARD_BG, CARD_FOOTER, CARD_FOOTER_HOVER,
+    CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG, LIVE_GREEN, MICA_RAIL,
+    STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavSection {
@@ -71,20 +52,6 @@ impl EditorTab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConnectionStatus {
-    Disconnected,
-    Connecting,
-    Connected,
-    Failed(String),
-}
-
-#[derive(Debug)]
-enum SessionEvent {
-    Connected,
-    Disconnected(Option<String>),
-}
-
 /// Modal/overlay state for adding or editing a PC profile.
 struct PcEditorState {
     is_new: bool,
@@ -98,8 +65,7 @@ struct PcEditorState {
 
 impl PcEditorState {
     fn new_pc() -> Self {
-        let profile = PcProfile::new_default();
-        Self::from_profile(profile, true)
+        Self::from_profile(PcProfile::new_default(), true)
     }
 
     fn edit_pc(profile: PcProfile) -> Self {
@@ -169,21 +135,8 @@ struct ConnectPrompt {
     focused_once: bool,
 }
 
-struct ActiveSessionHandle {
-    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    update_rx: mpsc::UnboundedReceiver<FrameUpdate>,
-    event_rx: mpsc::UnboundedReceiver<SessionEvent>,
-    active_addr: String,
-    desktop_width: u16,
-    desktop_height: u16,
-    dynamic_resize: bool,
-    target_monitors: Vec<MonitorInfo>,
-    target_bounds: Option<VirtualDesktopBounds>,
-    start_fullscreen: bool,
-}
-
-/// Main `eframe` application featuring the Windows-App-inspired Devices gallery,
-/// multi-PC profile library, multi-monitor support, and non-disruptive borderless fullscreen.
+/// Main `eframe` application hosting the Windows 11 Fluent 2 Devices gallery
+/// and spawning each RDP session inside its own separate native OS window.
 pub struct RdpClientApp {
     nav: NavSection,
     store: ProfileStore,
@@ -192,21 +145,14 @@ pub struct RdpClientApp {
     remote_pcs_expanded: bool,
     editor: Option<PcEditorState>,
     connect_prompt: Option<ConnectPrompt>,
+    banner_error: Option<String>,
 
-    status: ConnectionStatus,
-    session: Option<ActiveSessionHandle>,
-    rdp_texture: Option<TextureHandle>,
+    next_session_seq: u64,
+    sessions: Vec<ActiveSessionWindow>,
     card_texture: Option<TextureHandle>,
     clipboard_host: NativeClipboardHost,
-    translator: InputTranslator,
-    prev_modifiers: egui::Modifiers,
-    last_pointer_sent: Option<(u16, u16)>,
 
     theme_applied: bool,
-    is_fullscreen: bool,
-    saved_window_rect: Option<(Pos2, Vec2)>,
-    fullscreen_bar_pinned: bool,
-    fullscreen_bar_visible: bool,
     cli_auto_connect: Option<(PcProfile, String)>,
 }
 
@@ -215,7 +161,6 @@ impl RdpClientApp {
         let mut store = storage::load_profiles();
         let monitors = enumerate_monitors();
 
-        // If CLI passed host + username + password, prepare an immediate auto-connect profile
         let cli_auto_connect =
             if let (Some(host), Some(username), Some(password)) =
                 (&args.host, &args.username, &args.password)
@@ -232,7 +177,11 @@ impl RdpClientApp {
                 pc.experience = args.bandwidth.experience_defaults();
                 pc.color_depth = args.bandwidth.recommended_color_depth();
                 pc.start_fullscreen = args.fullscreen;
-                if !store.profiles.iter().any(|p| p.host == pc.host && p.port == pc.port) {
+                if !store
+                    .profiles
+                    .iter()
+                    .any(|p| p.host == pc.host && p.port == pc.port)
+                {
                     store.profiles.push(pc.clone());
                     storage::save_profiles(&store);
                 }
@@ -249,139 +198,17 @@ impl RdpClientApp {
             remote_pcs_expanded: true,
             editor: None,
             connect_prompt: None,
-            status: ConnectionStatus::Disconnected,
-            session: None,
-            rdp_texture: None,
+            banner_error: None,
+            next_session_seq: 1,
+            sessions: Vec::new(),
             card_texture: None,
             clipboard_host: NativeClipboardHost::new(),
-            translator: InputTranslator::default(),
-            prev_modifiers: egui::Modifiers::NONE,
-            last_pointer_sent: None,
             theme_applied: false,
-            is_fullscreen: false,
-            saved_window_rect: None,
-            fullscreen_bar_pinned: false,
-            fullscreen_bar_visible: true,
             cli_auto_connect,
         }
     }
 
-    fn apply_theme(ctx: &egui::Context) {
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.interact_size = egui::vec2(36.0, 32.0);
-        style.spacing.window_margin = Margin::same(16);
-
-        let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(TEXT_PRIMARY);
-        visuals.panel_fill = BG_WORKSPACE;
-        visuals.window_fill = BG_CARD;
-        visuals.extreme_bg_color = BG_RAISED;
-        visuals.faint_bg_color = BG_CARD;
-
-        visuals.widgets.noninteractive.bg_fill = BG_CARD;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-
-        visuals.widgets.inactive.bg_fill = BG_RAISED;
-        visuals.widgets.inactive.weak_bg_fill = BG_RAISED;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-
-        visuals.widgets.hovered.bg_fill = BG_HOVER;
-        visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, HAIRLINE_STRONG);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-
-        visuals.widgets.active.bg_fill = BG_HOVER;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-        visuals.widgets.active.corner_radius = CornerRadius::same(6);
-
-        visuals.selection.bg_fill = ACCENT_BLUE;
-        visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
-
-        style.visuals = visuals;
-        ctx.set_style(style);
-    }
-
-    /// Enters or exits **Borderless Windowed Fullscreen** on the target monitor(s).
-    /// Deliberately avoids `ViewportCommand::Fullscreen(true)` so Windows DWM does NOT
-    /// trigger exclusive fullscreen mode switches that disturb other open Windows RDP (`mstsc`) windows.
-    fn set_borderless_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
-        if self.is_fullscreen == enabled {
-            return;
-        }
-
-        let ppp = ctx.pixels_per_point().max(1.0);
-
-        if enabled {
-            // Save current windowed outer position & inner size for clean restoration
-            let prev = ctx.input(|i| {
-                let outer = i.viewport().outer_rect.map(|r| r.min);
-                let inner = i.viewport().inner_rect.map(|r| r.size());
-                (outer, inner)
-            });
-            if let (Some(pos), Some(size)) = prev {
-                self.saved_window_rect = Some((pos, size));
-            }
-
-            let bounds = self
-                .session
-                .as_ref()
-                .and_then(|s| s.target_bounds)
-                .or_else(|| combined_bounds(&self.monitors[..self.monitors.len().min(1)]));
-
-            if let Some(b) = bounds {
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                    b.left as f32 / ppp,
-                    b.top as f32 / ppp,
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                    b.width as f32 / ppp,
-                    b.height as f32 / ppp,
-                )));
-
-                // Push dynamic monitor layout / resize to server if session is active
-                if let Some(ref session) = self.session {
-                    if session.target_monitors.len() > 1 {
-                        let _ = session
-                            .cmd_tx
-                            .send(SessionCommand::SetMonitorLayout(session.target_monitors.clone()));
-                    } else if session.dynamic_resize
-                        && (u32::from(session.desktop_width) != b.width
-                            || u32::from(session.desktop_height) != b.height)
-                    {
-                        let _ = session.cmd_tx.send(SessionCommand::Resize {
-                            width: b.width,
-                            height: b.height,
-                        });
-                    }
-                }
-            }
-
-            self.is_fullscreen = true;
-            self.fullscreen_bar_visible = true;
-        } else {
-            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-            if let Some((pos, size)) = self.saved_window_rect.take() {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 680.0)));
-            }
-            self.is_fullscreen = false;
-            self.fullscreen_bar_visible = false;
-        }
-    }
-
-    fn connect_profile(&mut self, ctx: &egui::Context, mut profile: PcProfile, password: String) {
-        // Refresh monitor list in case user plugged/unplugged a display
+    fn launch_session_window(&mut self, ctx: &egui::Context, profile: PcProfile, password: String) {
         self.monitors = enumerate_monitors();
         let target_monitors = resolve_selected_monitors(
             &self.monitors,
@@ -390,20 +217,20 @@ impl RdpClientApp {
         );
         let target_bounds = combined_bounds(&target_monitors);
 
-        let (width, height) = if profile.start_fullscreen
-            || profile.fit_monitor
-            || target_monitors.len() > 1
-        {
-            if let Some(b) = target_bounds {
-                (b.width.min(u32::from(u16::MAX)) as u16, b.height.min(u32::from(u16::MAX)) as u16)
+        let (width, height) =
+            if profile.start_fullscreen || profile.fit_monitor || target_monitors.len() > 1 {
+                if let Some(b) = target_bounds {
+                    (
+                        b.width.min(u32::from(u16::MAX)) as u16,
+                        b.height.min(u32::from(u16::MAX)) as u16,
+                    )
+                } else {
+                    (profile.width, profile.height)
+                }
             } else {
                 (profile.width, profile.height)
-            }
-        } else {
-            (profile.width, profile.height)
-        };
+            };
 
-        // Persist updated username if modified in the connect modal (never password!)
         if let Some(existing) = self.store.profiles.iter_mut().find(|p| p.id == profile.id) {
             existing.username = profile.username.clone();
             storage::save_profiles(&self.store);
@@ -426,19 +253,17 @@ impl RdpClientApp {
         ) {
             Ok(c) => c,
             Err(e) => {
-                self.status = ConnectionStatus::Failed(e.to_string());
+                self.banner_error = Some(e.to_string());
                 return;
             }
         };
-
-        profile.width = cfg.width;
-        profile.height = cfg.height;
 
         let active_addr = cfg.socket_addr();
         let desktop_width = cfg.width;
         let desktop_height = cfg.height;
         let dynamic_resize = cfg.resources.dynamic_resize;
         let start_fullscreen = profile.start_fullscreen || target_monitors.len() > 1;
+        let display_title = profile.display_title();
 
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -448,22 +273,16 @@ impl RdpClientApp {
         let clipboard_factory = if cfg.resources.clipboard {
             self.clipboard_host.attach_session(clip_tx)
         } else {
-            self.clipboard_host.detach_session();
             None
         };
 
-        let repaint_ctx = ctx.clone();
-        let event_ctx = ctx.clone();
+        let seq = self.next_session_seq;
+        self.next_session_seq += 1;
 
-        self.connect_prompt = None;
-        self.editor = None;
-        self.status = ConnectionStatus::Connecting;
-        self.rdp_texture = None;
-        self.last_pointer_sent = None;
-        self.session = Some(ActiveSessionHandle {
-            cmd_tx,
-            update_rx,
-            event_rx,
+        let session_window = ActiveSessionWindow::new(
+            seq,
+            profile.id.clone(),
+            display_title,
             active_addr,
             desktop_width,
             desktop_height,
@@ -471,10 +290,17 @@ impl RdpClientApp {
             target_monitors,
             target_bounds,
             start_fullscreen,
-        });
+            cmd_tx,
+            update_rx,
+            event_rx,
+        );
+        let child_viewport_id = session_window.viewport_id;
+
+        let repaint_ctx = ctx.clone();
+        let event_ctx = ctx.clone();
 
         let spawn_res = std::thread::Builder::new()
-            .name("rdp-session".to_owned())
+            .name(format!("rdp-session-{seq}"))
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -483,6 +309,7 @@ impl RdpClientApp {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
+                        event_ctx.request_repaint_of(child_viewport_id);
                         event_ctx.request_repaint();
                         return;
                     }
@@ -494,10 +321,11 @@ impl RdpClientApp {
                 let result = local.block_on(&rt, async move {
                     let connected = connect_rdp(&cfg, clipboard_factory).await?;
                     let _ = inner_event_tx.send(SessionEvent::Connected);
+                    inner_event_ctx.request_repaint_of(child_viewport_id);
                     inner_event_ctx.request_repaint();
 
                     let notify_redraw: Box<dyn Fn() + Send> = Box::new(move || {
-                        repaint_ctx.request_repaint();
+                        repaint_ctx.request_repaint_of(child_viewport_id);
                     });
                     let sink = Box::new(ChannelFramebufferSink::new(
                         update_tx,
@@ -516,77 +344,41 @@ impl RdpClientApp {
                         let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
                     }
                 }
+                event_ctx.request_repaint_of(child_viewport_id);
                 event_ctx.request_repaint();
             });
 
-        if let Err(e) = spawn_res {
-            self.session = None;
-            self.clipboard_host.detach_session();
-            self.status = ConnectionStatus::Failed(format!("failed to spawn session thread: {e}"));
-        }
-    }
-
-    fn disconnect(&mut self, ctx: &egui::Context) {
-        if self.session.is_some() {
-            info!("disconnecting active RDP session");
-        }
-        self.session = None;
-        self.rdp_texture = None;
-        self.clipboard_host.detach_session();
-        self.status = ConnectionStatus::Disconnected;
-        self.set_borderless_fullscreen(ctx, false);
-    }
-
-    fn poll_session_events(&mut self, ctx: &egui::Context) {
-        let mut connected_now = false;
-        let mut should_fs = false;
-        let mut disconnect_reason: Option<Option<String>> = None;
-
-        if let Some(session) = self.session.as_mut() {
-            while let Ok(ev) = session.event_rx.try_recv() {
-                match ev {
-                    SessionEvent::Connected => {
-                        self.status = ConnectionStatus::Connected;
-                        connected_now = true;
-                        should_fs = session.start_fullscreen;
-                    }
-                    SessionEvent::Disconnected(err) => {
-                        disconnect_reason = Some(err);
-                    }
-                }
+        match spawn_res {
+            Ok(_) => {
+                self.connect_prompt = None;
+                self.editor = None;
+                self.banner_error = None;
+                self.sessions.push(session_window);
+            }
+            Err(e) => {
+                self.banner_error = Some(format!("failed to start RDP session thread: {e}"));
             }
         }
-
-        if connected_now && should_fs {
-            self.set_borderless_fullscreen(ctx, true);
-        }
-
-        if let Some(maybe_err) = disconnect_reason {
-            self.session = None;
-            self.rdp_texture = None;
-            self.clipboard_host.detach_session();
-            self.set_borderless_fullscreen(ctx, false);
-            self.status = match maybe_err {
-                Some(err) => ConnectionStatus::Failed(err),
-                None => ConnectionStatus::Disconnected,
-            };
-        }
     }
 
-    /// Slim Windows-App-style left icon rail (`Favorites`, `Devices`, `+ Add`, bottom `Settings`).
+    fn has_active_session(&self, profile_id: &str) -> bool {
+        self.sessions.iter().any(|s| {
+            s.profile_id == profile_id && matches!(s.status, SessionWindowStatus::Connected)
+        })
+    }
+
     fn render_icon_rail(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("windows_app_rail")
+        egui::SidePanel::left("windows11_rail")
             .resizable(false)
             .exact_width(68.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_RAIL)
-                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .fill(MICA_RAIL)
+                    .stroke(Stroke::new(1.0, STROKE_SUBTLE))
                     .inner_margin(Margin::symmetric(6, 12)),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    // Favorites
                     if rail_nav_item(
                         ui,
                         "Favorites",
@@ -595,9 +387,9 @@ impl RdpClientApp {
                             draw_star_icon(
                                 p,
                                 r.center(),
-                                8.0,
+                                7.8,
                                 active,
-                                if active { ACCENT_BLUE } else { TEXT_SECONDARY },
+                                if active { ACCENT } else { TEXT_SECONDARY },
                             )
                         },
                     ) {
@@ -607,7 +399,6 @@ impl RdpClientApp {
 
                     ui.add_space(4.0);
 
-                    // Devices
                     if rail_nav_item(
                         ui,
                         "Devices",
@@ -616,7 +407,7 @@ impl RdpClientApp {
                             draw_monitor_icon(
                                 p,
                                 r,
-                                if active { ACCENT_BLUE } else { TEXT_SECONDARY },
+                                if active { ACCENT } else { TEXT_SECONDARY },
                                 active,
                             )
                         },
@@ -626,36 +417,28 @@ impl RdpClientApp {
                     }
 
                     ui.add_space(8.0);
-                    let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 1.0), Sense::hover());
-                    ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, HAIRLINE_STRONG);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(36.0, 1.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep_rect, CornerRadius::ZERO, STROKE_CONTROL);
                     ui.add_space(8.0);
 
-                    // + Add
                     let adding = self.editor.as_ref().is_some_and(|e| e.is_new);
                     if rail_nav_item(ui, "Add", adding, |p, r, active| {
-                        draw_plus_icon(
-                            p,
-                            r,
-                            if active { ACCENT_BLUE } else { TEXT_SECONDARY },
-                        )
+                        draw_plus_icon(p, r, if active { ACCENT } else { TEXT_SECONDARY })
                     }) {
                         self.monitors = enumerate_monitors();
                         self.editor = Some(PcEditorState::new_pc());
                     }
                 });
 
-                // Bottom-pinned Settings icon
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     if rail_nav_item(
                         ui,
                         "Settings",
                         self.nav == NavSection::Settings && self.editor.is_none(),
                         |p, r, active| {
-                            draw_gear_icon(
-                                p,
-                                r,
-                                if active { ACCENT_BLUE } else { TEXT_SECONDARY },
-                            )
+                            draw_gear_icon(p, r, if active { ACCENT } else { TEXT_SECONDARY })
                         },
                     ) {
                         self.monitors = enumerate_monitors();
@@ -674,62 +457,27 @@ impl RdpClientApp {
         self.render_icon_rail(ctx);
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_WORKSPACE).inner_margin(Margin::same(28)))
+            .frame(egui::Frame::new().fill(LAYER_BG).inner_margin(Margin::same(28)))
             .show(ctx, |ui| {
-                // Status / error banners
-                if self.status == ConnectionStatus::Connecting {
+                if let Some(ref err) = self.banner_error.clone() {
                     egui::Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, ACCENT_BLUE))
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(ERR_BG)
+                        .stroke(Stroke::new(1.0, ERR_BORDER))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                let addr = self
-                                    .session
-                                    .as_ref()
-                                    .map(|s| s.active_addr.as_str())
-                                    .unwrap_or("");
-                                ui.label(
-                                    RichText::new(format!("Connecting to {addr}"))
-                                        .size(13.0)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Cancel").clicked() {
-                                            self.disconnect(ctx);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(16.0);
-                } else if let ConnectionStatus::Failed(ref err) = self.status {
-                    let mut dismiss = false;
-                    egui::Frame::new()
-                        .fill(SEMANTIC_ERR_BG)
-                        .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(err).size(13.0).color(SEMANTIC_ERR_TEXT));
+                                ui.label(RichText::new(err).size(13.0).color(ERR_TEXT));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui.button("Dismiss").clicked() {
-                                            dismiss = true;
+                                            self.banner_error = None;
                                         }
                                     },
                                 );
                             });
                         });
-                    if dismiss {
-                        self.status = ConnectionStatus::Disconnected;
-                    }
                     ui.add_space(16.0);
                 }
 
@@ -738,7 +486,7 @@ impl RdpClientApp {
                 } else {
                     match self.nav {
                         NavSection::Devices | NavSection::Favorites => {
-                            self.render_devices_gallery(ui);
+                            self.render_devices_gallery(ctx, ui);
                         }
                         NavSection::Settings => {
                             self.render_settings_page(ui);
@@ -750,24 +498,24 @@ impl RdpClientApp {
         self.render_connect_password_modal(ctx);
     }
 
-    fn render_devices_gallery(&mut self, ui: &mut egui::Ui) {
+    fn render_devices_gallery(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let is_favorites = self.nav == NavSection::Favorites;
 
-        // Top header row: Title on left, Search box on right (matching Windows App screenshot)
+        // Top header row: Title on left, Fluent 2 Search box on right
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if is_favorites { "Favorites" } else { "Devices" })
-                    .size(26.0)
+                    .size(28.0)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::Frame::new()
-                    .fill(BG_RAISED)
-                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 4))
+                    .fill(CONTROL_BG)
+                    .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
@@ -776,7 +524,7 @@ impl RdpClientApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .frame(false)
-                                    .desired_width(210.0)
+                                    .desired_width(220.0)
                                     .hint_text("Search"),
                             );
                         });
@@ -786,7 +534,7 @@ impl RdpClientApp {
 
         ui.add_space(16.0);
 
-        // Second toolbar row: A-Z sort | List / Grid toggle (right aligned)
+        // Second toolbar row
         ui.horizontal(|ui| {
             let expand_label = if self.remote_pcs_expanded {
                 "v  Remote PCs"
@@ -795,32 +543,43 @@ impl RdpClientApp {
             };
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(expand_label)
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
+                    egui::Button::new(RichText::new(expand_label).size(13.5).color(TEXT_PRIMARY))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                 )
                 .clicked()
             {
                 self.remote_pcs_expanded = !self.remote_pcs_expanded;
             }
 
+            if !self.sessions.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(108, 203, 95, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(108, 203, 95, 90)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} active window(s)", self.sessions.len()))
+                                .size(11.5)
+                                .color(LIVE_GREEN),
+                        );
+                    });
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Grid view icon
                 let (grid_rect, grid_resp) =
                     ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
                 if grid_resp.hovered() {
                     ui.painter()
-                        .rect_filled(grid_rect, CornerRadius::same(6), BG_HOVER);
+                        .rect_filled(grid_rect, CornerRadius::same(4), CONTROL_HOVER);
                 }
                 draw_grid_icon(
                     ui.painter(),
                     grid_rect.shrink(6.0),
                     if self.store.grid_view {
-                        ACCENT_BLUE
+                        ACCENT
                     } else {
                         TEXT_SECONDARY
                     },
@@ -830,18 +589,17 @@ impl RdpClientApp {
                     storage::save_profiles(&self.store);
                 }
 
-                // List view icon
                 let (list_rect, list_resp) =
                     ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
                 if list_resp.hovered() {
                     ui.painter()
-                        .rect_filled(list_rect, CornerRadius::same(6), BG_HOVER);
+                        .rect_filled(list_rect, CornerRadius::same(4), CONTROL_HOVER);
                 }
                 draw_list_icon(
                     ui.painter(),
                     list_rect.shrink(6.0),
                     if !self.store.grid_view {
-                        ACCENT_BLUE
+                        ACCENT
                     } else {
                         TEXT_SECONDARY
                     },
@@ -851,23 +609,23 @@ impl RdpClientApp {
                     storage::save_profiles(&self.store);
                 }
 
-                // Vertical divider
                 let (div_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
                 ui.painter().line_segment(
                     [
                         Pos2::new(div_rect.center().x, div_rect.top()),
                         Pos2::new(div_rect.center().x, div_rect.bottom()),
                     ],
-                    Stroke::new(1.0, HAIRLINE_STRONG),
+                    Stroke::new(1.0, STROKE_CONTROL),
                 );
 
-                // Sort A-Z / Z-A
                 let sort_label = if self.store.sort_asc { "A-Z v" } else { "Z-A ^" };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(sort_label).size(12.5).color(TEXT_SECONDARY))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+                        egui::Button::new(
+                            RichText::new(sort_label).size(12.5).color(TEXT_SECONDARY),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                     )
                     .clicked()
                 {
@@ -883,7 +641,6 @@ impl RdpClientApp {
             return;
         }
 
-        // Filter & sort profiles
         let query = self.search_query.trim().to_lowercase();
         let mut visible: Vec<PcProfile> = self
             .store
@@ -925,12 +682,12 @@ impl RdpClientApp {
                 ui.add_space(12.0);
                 if !is_favorites && query.is_empty() {
                     let add_btn = egui::Button::new(
-                        RichText::new("Add a PC").size(13.5).color(BG_RAIL),
+                        RichText::new("Add a PC").size(13.5).color(ACCENT_TEXT),
                     )
-                    .fill(TEXT_PRIMARY)
+                    .fill(ACCENT)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(120.0, 36.0));
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(egui::vec2(124.0, 34.0));
                     if ui.add(add_btn).clicked() {
                         self.monitors = enumerate_monitors();
                         self.editor = Some(PcEditorState::new_pc());
@@ -940,9 +697,10 @@ impl RdpClientApp {
             return;
         }
 
-        // Collect card actions so we don't mutate `self.store` mid-iteration
         enum CardAction {
             Connect(PcProfile),
+            FocusSession(String),
+            DisconnectSession(String),
             ToggleFavorite(String),
             Edit(PcProfile),
             Duplicate(PcProfile),
@@ -970,24 +728,22 @@ impl RdpClientApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for pc in chunk {
+                            let is_open = self.has_active_session(&pc.id);
                             let (card_rect, card_resp) =
                                 ui.allocate_exact_size(egui::vec2(card_w, card_h), Sense::click());
 
                             let hovered = card_resp.hovered();
-                            let border_color = if hovered { HAIRLINE_STRONG } else { HAIRLINE };
+                            let border_color = if hovered {
+                                STROKE_STRONG
+                            } else {
+                                STROKE_SUBTLE
+                            };
 
-                            // Card outer frame
-                            ui.painter().rect_filled(
-                                card_rect,
-                                CornerRadius::same(10),
-                                BG_CARD,
-                            );
+                            ui.painter()
+                                .rect_filled(card_rect, CornerRadius::same(8), CARD_BG);
 
-                            // Upper bloom artwork
-                            let art_rect = Rect::from_min_size(
-                                card_rect.min,
-                                egui::vec2(card_w, art_h),
-                            );
+                            let art_rect =
+                                Rect::from_min_size(card_rect.min, egui::vec2(card_w, art_h));
                             if let Some(ref tex) = self.card_texture {
                                 ui.painter().image(
                                     tex.id(),
@@ -997,19 +753,45 @@ impl RdpClientApp {
                                 );
                             }
 
-                            // Multi-monitor pill badge on top-left of card when enabled
+                            // Top-left status / multi-monitor badge
+                            let mut badge_x = art_rect.left() + 10.0;
+                            if is_open {
+                                let badge_rect = Rect::from_min_size(
+                                    Pos2::new(badge_x, art_rect.top() + 10.0),
+                                    egui::vec2(82.0, 22.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(16, 26, 20, 215),
+                                );
+                                ui.painter().circle_filled(
+                                    Pos2::new(badge_rect.left() + 10.0, badge_rect.center().y),
+                                    3.5,
+                                    LIVE_GREEN,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(badge_rect.left() + 18.0, badge_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Connected",
+                                    FontId::proportional(11.0),
+                                    LIVE_GREEN,
+                                );
+                                badge_x += 88.0;
+                            }
+
                             if matches!(
                                 pc.monitor_mode,
                                 MonitorMode::AllMonitors | MonitorMode::Selected(_)
                             ) {
                                 let badge_rect = Rect::from_min_size(
-                                    Pos2::new(art_rect.left() + 10.0, art_rect.top() + 10.0),
+                                    Pos2::new(badge_x, art_rect.top() + 10.0),
                                     egui::vec2(84.0, 22.0),
                                 );
                                 ui.painter().rect_filled(
                                     badge_rect,
                                     CornerRadius::same(4),
-                                    Color32::from_rgba_unmultiplied(14, 18, 28, 200),
+                                    Color32::from_rgba_unmultiplied(14, 18, 28, 205),
                                 );
                                 ui.painter().text(
                                     badge_rect.center(),
@@ -1020,7 +802,7 @@ impl RdpClientApp {
                                 );
                             }
 
-                            // Top-right favorite star button
+                            // Top-right favorite star
                             let star_rect = Rect::from_center_size(
                                 Pos2::new(art_rect.right() - 22.0, art_rect.top() + 20.0),
                                 egui::vec2(26.0, 26.0),
@@ -1040,7 +822,7 @@ impl RdpClientApp {
                                 action = Some(CardAction::ToggleFavorite(pc.id.clone()));
                             }
 
-                            // Bottom dark footer bar
+                            // Bottom frosted Fluent footer
                             let footer_rect = Rect::from_min_size(
                                 Pos2::new(card_rect.left(), art_rect.bottom()),
                                 egui::vec2(card_w, footer_h),
@@ -1050,17 +832,16 @@ impl RdpClientApp {
                                 CornerRadius {
                                     nw: 0,
                                     ne: 0,
-                                    sw: 10,
-                                    se: 10,
+                                    sw: 8,
+                                    se: 8,
                                 },
                                 if hovered {
-                                    BG_CARD_FOOTER_HOVER
+                                    CARD_FOOTER_HOVER
                                 } else {
-                                    BG_CARD_FOOTER
+                                    CARD_FOOTER
                                 },
                             );
 
-                            // PC display title
                             ui.painter().text(
                                 Pos2::new(footer_rect.left() + 14.0, footer_rect.center().y),
                                 Align2::LEFT_CENTER,
@@ -1069,7 +850,7 @@ impl RdpClientApp {
                                 TEXT_PRIMARY,
                             );
 
-                            // Bottom-right `...` context menu button
+                            // Bottom-right `...` flyout menu
                             let dots_rect = Rect::from_center_size(
                                 Pos2::new(footer_rect.right() - 22.0, footer_rect.center().y),
                                 egui::vec2(28.0, 28.0),
@@ -1079,8 +860,8 @@ impl RdpClientApp {
                             if dots_resp.hovered() {
                                 ui.painter().rect_filled(
                                     dots_rect,
-                                    CornerRadius::same(6),
-                                    BG_HOVER,
+                                    CornerRadius::same(4),
+                                    CONTROL_HOVER,
                                 );
                             }
                             draw_dots_icon(ui.painter(), dots_rect, TEXT_SECONDARY);
@@ -1095,8 +876,23 @@ impl RdpClientApp {
                                 &dots_resp,
                                 egui::PopupCloseBehavior::CloseOnClick,
                                 |ui| {
-                                    ui.set_min_width(136.0);
-                                    if ui.button("Connect").clicked() {
+                                    ui.set_min_width(148.0);
+                                    if is_open {
+                                        if ui.button("Focus window").clicked() {
+                                            action = Some(CardAction::FocusSession(pc.id.clone()));
+                                        }
+                                        if ui.button("Open new window").clicked() {
+                                            action = Some(CardAction::Connect(pc.clone()));
+                                        }
+                                        if ui
+                                            .button(RichText::new("Disconnect").color(ERR_TEXT))
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(CardAction::DisconnectSession(pc.id.clone()));
+                                        }
+                                        ui.separator();
+                                    } else if ui.button("Connect").clicked() {
                                         action = Some(CardAction::Connect(pc.clone()));
                                     }
                                     if ui.button("Edit").clicked() {
@@ -1115,9 +911,7 @@ impl RdpClientApp {
                                     }
                                     ui.separator();
                                     if ui
-                                        .button(
-                                            RichText::new("Delete").color(SEMANTIC_ERR_TEXT),
-                                        )
+                                        .button(RichText::new("Delete").color(ERR_TEXT))
                                         .clicked()
                                     {
                                         action = Some(CardAction::Delete(pc.id.clone()));
@@ -1125,34 +919,42 @@ impl RdpClientApp {
                                 },
                             );
 
-                            // Outer hairline border drawn last
                             ui.painter().rect_stroke(
                                 card_rect,
-                                CornerRadius::same(10),
+                                CornerRadius::same(8),
                                 Stroke::new(1.0, border_color),
                                 StrokeKind::Inside,
                             );
 
                             if card_resp.clicked() && !star_resp.clicked() && !dots_resp.clicked() {
-                                action = Some(CardAction::Connect(pc.clone()));
+                                if is_open {
+                                    action = Some(CardAction::FocusSession(pc.id.clone()));
+                                } else {
+                                    action = Some(CardAction::Connect(pc.clone()));
+                                }
                             }
                         }
                     });
                     ui.add_space(gap);
                 }
             } else {
-                // List view
                 for pc in &visible {
+                    let is_open = self.has_active_session(&pc.id);
                     egui::Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, HAIRLINE))
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (icon_r, _) =
                                     ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
-                                draw_monitor_icon(ui.painter(), icon_r, ACCENT_BLUE, false);
+                                draw_monitor_icon(
+                                    ui.painter(),
+                                    icon_r,
+                                    if is_open { LIVE_GREEN } else { ACCENT },
+                                    false,
+                                );
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(pc.display_title())
@@ -1171,7 +973,7 @@ impl RdpClientApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .button(RichText::new("Delete").color(SEMANTIC_ERR_TEXT))
+                                            .button(RichText::new("Delete").color(ERR_TEXT))
                                             .clicked()
                                         {
                                             action = Some(CardAction::Delete(pc.id.clone()));
@@ -1179,7 +981,12 @@ impl RdpClientApp {
                                         if ui.button("Edit").clicked() {
                                             action = Some(CardAction::Edit(pc.clone()));
                                         }
-                                        if ui.button("Connect").clicked() {
+                                        if is_open {
+                                            if ui.button("Focus").clicked() {
+                                                action =
+                                                    Some(CardAction::FocusSession(pc.id.clone()));
+                                            }
+                                        } else if ui.button("Connect").clicked() {
                                             action = Some(CardAction::Connect(pc.clone()));
                                         }
                                     },
@@ -1191,7 +998,6 @@ impl RdpClientApp {
             }
         });
 
-        // Execute card action
         if let Some(act) = action {
             match act {
                 CardAction::Connect(pc) => {
@@ -1203,6 +1009,14 @@ impl RdpClientApp {
                         show_password: false,
                         focused_once: false,
                     });
+                }
+                CardAction::FocusSession(profile_id) => {
+                    if let Some(s) = self.sessions.iter().find(|s| s.profile_id == profile_id) {
+                        s.focus(ctx);
+                    }
+                }
+                CardAction::DisconnectSession(profile_id) => {
+                    self.sessions.retain(|s| s.profile_id != profile_id);
                 }
                 CardAction::ToggleFavorite(id) => {
                     if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
@@ -1247,7 +1061,7 @@ impl RdpClientApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(if editor.is_new { "Add PC" } else { "Edit PC" })
-                        .size(22.0)
+                        .size(24.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -1259,7 +1073,7 @@ impl RdpClientApp {
             });
             ui.add_space(12.0);
 
-            // Horizontal tab strip
+            // Windows 11 Pivot-style horizontal tabs
             ui.horizontal(|ui| {
                 for tab in [
                     EditorTab::General,
@@ -1268,22 +1082,28 @@ impl RdpClientApp {
                     EditorTab::Experience,
                 ] {
                     let active = editor.tab == tab;
-                    let mut btn = egui::Button::new(
-                        RichText::new(tab.label()).size(13.0).color(if active {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_SECONDARY
-                        }),
-                    )
-                    .corner_radius(CornerRadius::same(6));
-                    if active {
-                        btn = btn
-                            .fill(BG_HOVER)
-                            .stroke(Stroke::new(1.0, ACCENT_BLUE));
-                    } else {
-                        btn = btn.fill(BG_CARD);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(132.0, 34.0), Sense::click());
+                    if resp.hovered() && !active {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), CONTROL_BG);
                     }
-                    if ui.add_sized([128.0, 32.0], btn).clicked() {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        tab.label(),
+                        FontId::proportional(13.5),
+                        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    );
+                    if active {
+                        let underline = Rect::from_min_size(
+                            Pos2::new(rect.left() + 18.0, rect.bottom() - 2.5),
+                            egui::vec2(rect.width() - 36.0, 2.5),
+                        );
+                        ui.painter()
+                            .rect_filled(underline, CornerRadius::same(2), ACCENT);
+                    }
+                    if resp.clicked() {
                         editor.tab = tab;
                     }
                 }
@@ -1293,20 +1113,20 @@ impl RdpClientApp {
 
             if let Some(ref err) = editor.validation_error {
                 egui::Frame::new()
-                    .fill(SEMANTIC_ERR_BG)
-                    .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
-                    .corner_radius(CornerRadius::same(8))
+                    .fill(ERR_BG)
+                    .stroke(Stroke::new(1.0, ERR_BORDER))
+                    .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(err).size(13.0).color(SEMANTIC_ERR_TEXT));
+                        ui.label(RichText::new(err).size(13.0).color(ERR_TEXT));
                     });
                 ui.add_space(12.0);
             }
 
             match editor.tab {
                 EditorTab::General => {
-                    draw_group_card(ui, "PC connection", |ui| {
+                    draw_fluent_card(ui, "PC connection", |ui| {
                         ui.label(
                             RichText::new("Friendly name (optional)")
                                 .size(12.0)
@@ -1417,7 +1237,7 @@ impl RdpClientApp {
                     });
                 }
                 EditorTab::Display => {
-                    draw_group_card(ui, "Monitors", |ui| {
+                    draw_fluent_card(ui, "Monitors", |ui| {
                         let selected_list = resolve_selected_monitors(
                             &monitors,
                             &editor.profile.monitor_mode,
@@ -1427,9 +1247,12 @@ impl RdpClientApp {
                         ui.add_space(12.0);
 
                         ui.horizontal(|ui| {
-                            let is_single = matches!(editor.profile.monitor_mode, MonitorMode::Single);
-                            let is_all = matches!(editor.profile.monitor_mode, MonitorMode::AllMonitors);
-                            let is_sel = matches!(editor.profile.monitor_mode, MonitorMode::Selected(_));
+                            let is_single =
+                                matches!(editor.profile.monitor_mode, MonitorMode::Single);
+                            let is_all =
+                                matches!(editor.profile.monitor_mode, MonitorMode::AllMonitors);
+                            let is_sel =
+                                matches!(editor.profile.monitor_mode, MonitorMode::Selected(_));
 
                             if ui.selectable_label(is_single, "Single monitor").clicked() {
                                 editor.profile.monitor_mode = MonitorMode::Single;
@@ -1505,7 +1328,7 @@ impl RdpClientApp {
 
                     ui.add_space(12.0);
 
-                    draw_group_card(ui, "Resolution and colors", |ui| {
+                    draw_fluent_card(ui, "Resolution and colors", |ui| {
                         ui.checkbox(
                             &mut editor.profile.start_fullscreen,
                             "Start in borderless full screen (fits selected monitor(s))",
@@ -1562,7 +1385,7 @@ impl RdpClientApp {
                     });
                 }
                 EditorTab::LocalResources => {
-                    draw_group_card(ui, "Clipboard, drives, and audio", |ui| {
+                    draw_fluent_card(ui, "Clipboard, drives, and audio", |ui| {
                         ui.checkbox(
                             &mut editor.profile.resources.clipboard,
                             "Clipboard redirection (copy and paste between PCs)",
@@ -1637,7 +1460,7 @@ impl RdpClientApp {
                     });
                 }
                 EditorTab::Experience => {
-                    draw_group_card(ui, "Connection speed and visual effects", |ui| {
+                    draw_fluent_card(ui, "Connection speed and visual effects", |ui| {
                         let mut selected_bw = editor.profile.bandwidth;
                         egui::ComboBox::from_id_salt("editor_bandwidth")
                             .width(340.0)
@@ -1712,11 +1535,11 @@ impl RdpClientApp {
 
             ui.horizontal(|ui| {
                 let save_btn =
-                    egui::Button::new(RichText::new("Save").size(13.5).color(BG_RAIL))
-                        .fill(TEXT_PRIMARY)
+                    egui::Button::new(RichText::new("Save").size(13.5).color(ACCENT_TEXT))
+                        .fill(ACCENT)
                         .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(egui::vec2(104.0, 36.0));
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(104.0, 34.0));
                 if ui.add(save_btn).clicked() {
                     if let Some(p) = editor.validate_and_finalize() {
                         save_only = Some(p);
@@ -1724,8 +1547,8 @@ impl RdpClientApp {
                 }
 
                 let connect_btn = egui::Button::new(RichText::new("Save & Connect").size(13.5))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(132.0, 36.0));
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(egui::vec2(132.0, 34.0));
                 if ui.add(connect_btn).clicked() {
                     if let Some(p) = editor.validate_and_finalize() {
                         save_and_connect = Some(p);
@@ -1733,7 +1556,7 @@ impl RdpClientApp {
                 }
 
                 if ui
-                    .add_sized([88.0, 36.0], egui::Button::new("Cancel"))
+                    .add_sized([88.0, 34.0], egui::Button::new("Cancel"))
                     .clicked()
                 {
                     close_editor = true;
@@ -1767,10 +1590,15 @@ impl RdpClientApp {
 
     fn render_settings_page(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(680.0);
-        ui.label(RichText::new("Settings").size(26.0).strong().color(TEXT_PRIMARY));
+        ui.label(
+            RichText::new("Settings")
+                .size(28.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
         ui.add_space(16.0);
 
-        draw_group_card(ui, "Detected monitors", |ui| {
+        draw_fluent_card(ui, "Detected monitors", |ui| {
             draw_monitor_topology_preview(ui, &self.monitors, &self.monitors);
             ui.add_space(12.0);
             for m in &self.monitors {
@@ -1793,9 +1621,13 @@ impl RdpClientApp {
 
         ui.add_space(12.0);
 
-        draw_group_card(ui, "Keyboard shortcuts", |ui| {
-            draw_shortcut_row(ui, "F11", "Toggle borderless full screen");
-            draw_shortcut_row(ui, "Ctrl+Alt+F", "Toggle borderless full screen");
+        draw_fluent_card(ui, "Keyboard shortcuts", |ui| {
+            draw_shortcut_row(ui, "F11", "Toggle borderless full screen in RDP window");
+            draw_shortcut_row(
+                ui,
+                "Ctrl+Alt+F",
+                "Toggle borderless full screen in RDP window",
+            );
             draw_shortcut_row(ui, "Enter", "Connect from password prompt");
         });
     }
@@ -1809,7 +1641,7 @@ impl RdpClientApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(400.0, 210.0))
+                .fixed_size(egui::vec2(400.0, 214.0))
                 .show(ctx, |ui| {
                     let monitor_desc = match &prompt.profile.monitor_mode {
                         MonitorMode::Single => "Single monitor".to_owned(),
@@ -1863,11 +1695,11 @@ impl RdpClientApp {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         let btn = egui::Button::new(
-                            RichText::new("Connect").size(13.5).color(BG_RAIL),
+                            RichText::new("Connect").size(13.5).color(ACCENT_TEXT),
                         )
-                        .fill(TEXT_PRIMARY)
+                        .fill(ACCENT)
                         .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(4))
                         .min_size(egui::vec2(112.0, 34.0));
                         if ui.add(btn).clicked() || enter_pressed {
                             let mut p = prompt.profile.clone();
@@ -1887,432 +1719,9 @@ impl RdpClientApp {
         }
 
         if let Some((profile, password)) = do_connect {
-            self.connect_profile(ctx, profile, password);
+            self.launch_session_window(ctx, profile, password);
         } else if cancel {
             self.connect_prompt = None;
-        }
-    }
-
-    fn render_remote_desktop(&mut self, ctx: &egui::Context) {
-        let toggle_fs_shortcut = ctx.input(|i| {
-            i.key_pressed(egui::Key::F11)
-                || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
-        });
-        if toggle_fs_shortcut {
-            self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
-        }
-
-        let mut should_disconnect = false;
-        let mut toggle_fullscreen = false;
-
-        if !self.is_fullscreen {
-            egui::TopBottomPanel::top("rdp_top_bar")
-                .exact_height(36.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(BG_RAIL)
-                        .stroke(Stroke::new(1.0, HAIRLINE))
-                        .inner_margin(Margin::symmetric(12, 4)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        draw_status_dot(ui, SEMANTIC_LIVE);
-                        if let Some(ref session) = self.session {
-                            ui.label(
-                                RichText::new(&session.active_addr)
-                                    .font(FontId::new(12.5, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}×{}",
-                                    session.desktop_width, session.desktop_height
-                                ))
-                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                            );
-                        }
-
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Disconnect")
-                                                .size(12.0)
-                                                .color(SEMANTIC_ERR_TEXT),
-                                        )
-                                        .fill(SEMANTIC_ERR_BG)
-                                        .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                                {
-                                    should_disconnect = true;
-                                }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Full screen").size(12.0),
-                                        )
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                                {
-                                    toggle_fullscreen = true;
-                                }
-                            },
-                        );
-                    });
-                });
-        }
-
-        // Apply all pending dirty-rect partial or full framebuffer updates directly to the GPU texture
-        if let Some(session) = self.session.as_mut() {
-            while let Ok(update) = session.update_rx.try_recv() {
-                match update {
-                    FrameUpdate::Full(frame) => {
-                        session.desktop_width = frame.width;
-                        session.desktop_height = frame.height;
-                        let image = ColorImage::from_rgba_unmultiplied(
-                            [usize::from(frame.width), usize::from(frame.height)],
-                            &frame.rgba,
-                        );
-                        match self.rdp_texture.as_mut() {
-                            Some(tex) => tex.set(image, TextureOptions::LINEAR),
-                            None => {
-                                self.rdp_texture = Some(ctx.load_texture(
-                                    "rdp_framebuffer",
-                                    image,
-                                    TextureOptions::LINEAR,
-                                ));
-                            }
-                        }
-                    }
-                    FrameUpdate::Partial {
-                        x,
-                        y,
-                        width,
-                        height,
-                        rgba,
-                    } => {
-                        if let Some(tex) = self.rdp_texture.as_mut() {
-                            let patch = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                            tex.set_partial([x, y], patch, TextureOptions::LINEAR);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut pointer_over_fullscreen_bar = false;
-        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-        if self.is_fullscreen {
-            if let Some(pos) = pointer_pos {
-                if pos.y <= 10.0 {
-                    self.fullscreen_bar_visible = true;
-                } else if !self.fullscreen_bar_pinned && pos.y > 48.0 {
-                    self.fullscreen_bar_visible = false;
-                }
-            }
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
-            .show(ctx, |ui| {
-                let Some(tex) = self.rdp_texture.as_ref() else {
-                    ui.centered_and_justified(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Waiting for initial remote frame")
-                                    .size(13.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                    });
-                    return;
-                };
-
-                let tex_size = tex.size_vec2();
-                let avail = ui.available_size();
-                let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
-                let draw_size = tex_size * scale;
-
-                let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-                let image_rect = Rect::from_center_size(rect.center(), draw_size);
-
-                ui.painter().image(
-                    tex.id(),
-                    image_rect,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-
-                if response.clicked() || response.hovered() {
-                    response.request_focus();
-                }
-
-                if self.is_fullscreen {
-                    let (bar_hovered, bar_disconnect, bar_windowed) =
-                        self.render_fullscreen_connection_bar(ctx);
-                    pointer_over_fullscreen_bar = bar_hovered;
-                    if bar_disconnect {
-                        should_disconnect = true;
-                    }
-                    if bar_windowed {
-                        toggle_fullscreen = true;
-                    }
-                }
-
-                if !pointer_over_fullscreen_bar {
-                    self.forward_input_events(
-                        ctx,
-                        image_rect,
-                        tex_size,
-                        response.has_focus(),
-                        toggle_fs_shortcut,
-                    );
-                }
-            });
-
-        if toggle_fullscreen {
-            self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
-        }
-        if should_disconnect {
-            self.disconnect(ctx);
-        }
-    }
-
-    fn render_fullscreen_connection_bar(&mut self, ctx: &egui::Context) -> (bool, bool, bool) {
-        let mut hovered = false;
-        let mut clicked_disconnect = false;
-        let mut clicked_windowed = false;
-
-        let show_bar = self.fullscreen_bar_pinned || self.fullscreen_bar_visible;
-
-        if !show_bar {
-            egui::Area::new(egui::Id::new("rdp_fs_handle"))
-                .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
-                .order(Order::Foreground)
-                .show(ctx, |ui| {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(96.0, 8.0), Sense::hover());
-                    let bar_rect = Rect::from_center_size(
-                        Pos2::new(rect.center().x, 2.0),
-                        egui::vec2(72.0, 3.0),
-                    );
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(240, 240, 242, 64),
-                    );
-                    if resp.hovered() {
-                        self.fullscreen_bar_visible = true;
-                        hovered = true;
-                    }
-                });
-            return (hovered, false, false);
-        }
-
-        let area_resp = egui::Area::new(egui::Id::new("rdp_fs_bar"))
-            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
-            .order(Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 10,
-                        se: 10,
-                    })
-                    .shadow(Shadow {
-                        offset: [0, 6],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::from_black_alpha(120),
-                    })
-                    .inner_margin(Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let pin_label = if self.fullscreen_bar_pinned {
-                                "Pinned"
-                            } else {
-                                "Pin"
-                            };
-                            let mut pin_btn = egui::Button::new(
-                                RichText::new(pin_label).size(12.0).color(
-                                    if self.fullscreen_bar_pinned {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_SECONDARY
-                                    },
-                                ),
-                            )
-                            .corner_radius(CornerRadius::same(6));
-                            if self.fullscreen_bar_pinned {
-                                pin_btn = pin_btn
-                                    .fill(BG_HOVER)
-                                    .stroke(Stroke::new(1.0, ACCENT_BLUE));
-                            }
-                            if ui.add(pin_btn).clicked() {
-                                self.fullscreen_bar_pinned = !self.fullscreen_bar_pinned;
-                            }
-
-                            ui.add_space(8.0);
-                            draw_status_dot(ui, SEMANTIC_LIVE);
-
-                            if let Some(ref session) = self.session {
-                                ui.label(
-                                    RichText::new(&session.active_addr)
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
-                                );
-                                if session.target_monitors.len() > 1 {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} monitors",
-                                            session.target_monitors.len()
-                                        ))
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                    );
-                                }
-                            }
-
-                            ui.add_space(12.0);
-
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("Windowed").size(12.0))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                clicked_windowed = true;
-                            }
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Disconnect")
-                                            .size(12.0)
-                                            .color(SEMANTIC_ERR_TEXT),
-                                    )
-                                    .fill(SEMANTIC_ERR_BG)
-                                    .stroke(Stroke::new(1.0, SEMANTIC_ERR_BORDER))
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                clicked_disconnect = true;
-                            }
-                        });
-                    });
-            });
-
-        if area_resp.response.hovered() || area_resp.response.contains_pointer() {
-            hovered = true;
-        }
-
-        (hovered, clicked_disconnect, clicked_windowed)
-    }
-
-    fn forward_input_events(
-        &mut self,
-        ctx: &egui::Context,
-        image_rect: Rect,
-        tex_size: Vec2,
-        has_focus: bool,
-        skip_fullscreen_keys: bool,
-    ) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-
-        let mut pending = Vec::new();
-        let mut coalesced_move: Option<(u16, u16)> = None;
-        let events = ctx.input(|i| i.events.clone());
-        let modifiers = ctx.input(|i| i.modifiers);
-
-        for ev in events {
-            match ev {
-                egui::Event::PointerMoved(pos) => {
-                    if let Some((rx, ry)) = map_pointer(pos, image_rect, tex_size) {
-                        coalesced_move = Some((rx, ry));
-                    }
-                }
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } => {
-                    if let Some((rx, ry)) = map_pointer(pos, image_rect, tex_size) {
-                        coalesced_move = None;
-                        self.last_pointer_sent = Some((rx, ry));
-                        pending.extend(self.translator.on_cursor_moved(rx, ry));
-                        pending.extend(self.translator.on_mouse_button(button, pressed));
-                    }
-                }
-                egui::Event::MouseWheel { delta, .. } => {
-                    if has_focus {
-                        pending.extend(self.translator.on_mouse_wheel(delta));
-                    }
-                }
-                egui::Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    ..
-                } => {
-                    if skip_fullscreen_keys && (key == egui::Key::F11 || key == egui::Key::F) {
-                        continue;
-                    }
-                    if has_focus && !repeat {
-                        pending.extend(self.translator.on_key(key, pressed));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some((rx, ry)) = coalesced_move {
-            if self.last_pointer_sent != Some((rx, ry)) {
-                self.last_pointer_sent = Some((rx, ry));
-                pending.extend(self.translator.on_cursor_moved(rx, ry));
-            }
-        }
-
-        if has_focus && modifiers != self.prev_modifiers {
-            if modifiers.shift != self.prev_modifiers.shift {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x2A), modifiers.shift),
-                );
-            }
-            if modifiers.ctrl != self.prev_modifiers.ctrl {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x1D), modifiers.ctrl),
-                );
-            }
-            if modifiers.alt != self.prev_modifiers.alt {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x38), modifiers.alt),
-                );
-            }
-            self.prev_modifiers = modifiers;
-        }
-
-        if !pending.is_empty() {
-            let _ = session.cmd_tx.send(SessionCommand::Input(pending));
         }
     }
 }
@@ -2320,20 +1729,28 @@ impl RdpClientApp {
 impl eframe::App for RdpClientApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
-            Self::apply_theme(ctx);
+            configure_windows11_theme(ctx);
             self.theme_applied = true;
         }
 
         if let Some((profile, password)) = self.cli_auto_connect.take() {
-            self.connect_profile(ctx, profile, password);
+            self.launch_session_window(ctx, profile, password);
         }
 
-        self.poll_session_events(ctx);
+        // 1. Always render the Main Windows 11 Devices Gallery window
+        self.render_gallery_shell(ctx);
 
-        if self.status == ConnectionStatus::Connected {
-            self.render_remote_desktop(ctx);
-        } else {
-            self.render_gallery_shell(ctx);
+        // 2. Poll and render each active RDP session in its own separate native OS window
+        let mut still_open = Vec::with_capacity(self.sessions.len());
+        for mut session in self.sessions.drain(..) {
+            if session.poll_events() && session.render_viewport(ctx) {
+                still_open.push(session);
+            }
+        }
+        self.sessions = still_open;
+
+        if self.sessions.is_empty() {
+            self.clipboard_host.detach_session();
         }
     }
 }
@@ -2347,17 +1764,17 @@ fn rail_nav_item(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(56.0, 52.0), Sense::click());
     if active {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), BG_RAISED);
-        // Active cobalt indicator pill on the left edge (matches Windows App rail)
+            .rect_filled(rect, CornerRadius::same(4), CONTROL_BG);
+        // Iconic Windows 11 NavigationView 3px × 18px centered accent pill
         let pill = Rect::from_min_size(
-            Pos2::new(rect.left() + 1.0, rect.top() + 12.0),
-            egui::vec2(3.0, rect.height() - 24.0),
+            Pos2::new(rect.left() + 1.0, rect.center().y - 9.0),
+            egui::vec2(3.0, 18.0),
         );
         ui.painter()
-            .rect_filled(pill, CornerRadius::same(2), ACCENT_BLUE);
+            .rect_filled(pill, CornerRadius::same(2), ACCENT);
     } else if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), BG_CARD);
+            .rect_filled(rect, CornerRadius::same(4), CARD_BG);
     }
 
     let icon_rect = Rect::from_center_size(
@@ -2377,7 +1794,6 @@ fn rail_nav_item(
     resp.clicked()
 }
 
-/// Draws a scaled visual diagram of all detected physical monitors, highlighting selected ones.
 fn draw_monitor_topology_preview(
     ui: &mut egui::Ui,
     all: &[MonitorInfo],
@@ -2385,11 +1801,11 @@ fn draw_monitor_topology_preview(
 ) {
     let (canvas, _) = ui.allocate_exact_size(egui::vec2(480.0, 96.0), Sense::hover());
     ui.painter()
-        .rect_filled(canvas, CornerRadius::same(8), BG_RAIL);
+        .rect_filled(canvas, CornerRadius::same(6), MICA_RAIL);
     ui.painter().rect_stroke(
         canvas,
-        CornerRadius::same(8),
-        Stroke::new(1.0, HAIRLINE),
+        CornerRadius::same(6),
+        Stroke::new(1.0, STROKE_SUBTLE),
         StrokeKind::Inside,
     );
 
@@ -2415,14 +1831,14 @@ fn draw_monitor_topology_preview(
         let r = Rect::from_min_size(Pos2::new(x + 1.0, y + 1.0), egui::vec2(w, h));
 
         let fill = if is_selected {
-            Color32::from_rgba_unmultiplied(76, 158, 255, 56)
+            Color32::from_rgba_unmultiplied(96, 205, 255, 52)
         } else {
-            BG_RAISED
+            CONTROL_BG
         };
         let stroke = if is_selected {
-            Stroke::new(1.5, ACCENT_BLUE)
+            Stroke::new(1.5, ACCENT)
         } else {
-            Stroke::new(1.0, HAIRLINE_STRONG)
+            Stroke::new(1.0, STROKE_CONTROL)
         };
         ui.painter().rect_filled(r, CornerRadius::same(4), fill);
         ui.painter()
@@ -2432,20 +1848,24 @@ fn draw_monitor_topology_preview(
             Align2::CENTER_CENTER,
             format!("{}", m.index + 1),
             FontId::new(13.0, FontFamily::Monospace),
-            if is_selected { TEXT_PRIMARY } else { TEXT_MUTED },
+            if is_selected {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
         );
     }
 }
 
-fn draw_group_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn draw_fluent_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(10))
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(13.5).color(TEXT_PRIMARY));
+            ui.label(RichText::new(title).size(14.0).strong().color(TEXT_PRIMARY));
             ui.add_space(12.0);
             add_contents(ui);
         });
@@ -2454,8 +1874,8 @@ fn draw_group_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mu
 fn draw_shortcut_row(ui: &mut egui::Ui, keycap: &str, action: &str) {
     ui.horizontal(|ui| {
         egui::Frame::new()
-            .fill(BG_RAISED)
-            .stroke(Stroke::new(1.0, HAIRLINE))
+            .fill(CONTROL_BG)
+            .stroke(Stroke::new(1.0, STROKE_CONTROL))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(6, 2))
             .show(ui, |ui| {
@@ -2470,27 +1890,7 @@ fn draw_shortcut_row(ui: &mut egui::Ui, keycap: &str, action: &str) {
     ui.add_space(4.0);
 }
 
-fn draw_status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
-}
-
-fn map_pointer(pos: Pos2, image_rect: Rect, tex_size: Vec2) -> Option<(u16, u16)> {
-    if !image_rect.contains(pos) || image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
-        return None;
-    }
-    let norm_x = (pos.x - image_rect.min.x) / image_rect.width();
-    let norm_y = (pos.y - image_rect.min.y) / image_rect.height();
-    let x = (norm_x * tex_size.x)
-        .round()
-        .clamp(0.0, (tex_size.x - 1.0).max(0.0)) as u16;
-    let y = (norm_y * tex_size.y)
-        .round()
-        .clamp(0.0, (tex_size.y - 1.0).max(0.0)) as u16;
-    Some((x, y))
-}
-
-/// Launches the interactive `eframe` GUI window.
+/// Launches the interactive Windows 11 Fluent 2 `eframe` GUI window.
 pub fn run_gui(args: CliArgs) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

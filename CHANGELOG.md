@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- Separate native OS RDP session windows (`session_window.rs` via `egui::Context::show_viewport_immediate`): launching a PC keeps the main Devices gallery open and supports multiple concurrent RDP session windows, live `Connected` card badges, and `Focus window` / `Disconnect` actions.
+- Native Windows 11 Fluent 2 Dark theme (`theme.rs`): loads real system `Segoe UI` and `Cascadia Mono` fonts, uses Windows 11 dark mode native titlebars (`ThemePreference::Dark`), Fluent 2 Mica/Layer surfaces (`#18181A`, `#202022`, `#2B2B2E`), `#60CDFF` accent buttons/indicators, 4px control / 8px card radii, and Pivot-style underline tabs.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added

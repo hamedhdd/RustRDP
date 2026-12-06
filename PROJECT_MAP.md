@@ -23,8 +23,10 @@ rust-rdp-client/
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
     ├── renderer.rs     # FrameUpdate (Full/Partial dirty-rect), ChannelFramebufferSink, PNG export
     ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP commands
+    ├── session_window.rs # Separate native OS RDP session viewport (borderless fullscreen, floating bar, input, partial GPU texture)
     ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + legacy migration
-    └── gui.rs          # Windows-App Devices gallery, Add/Edit PC editor, borderless multi-monitor fullscreen & canvas
+    ├── theme.rs        # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
+    └── gui.rs          # Windows 11 Devices gallery main window, Add/Edit PC flow, and multi-session orchestration
 ```
 
 ## 2. Data & Telemetry Flow
