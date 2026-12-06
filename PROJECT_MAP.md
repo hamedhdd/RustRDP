@@ -1,0 +1,45 @@
+# PROJECT_MAP.md
+
+## 1. Directory Tree & Component Index
+
+```text
+rust-rdp-client/
+├── Cargo.toml          # Pure-Rust dependencies (ironrdp, rustls, tokio, winit, softbuffer, clap, image)
+├── Cargo.lock          # Locked dependency graph (pins picky-krb 0.11.0 for sspi 0.16.1 compatibility)
+├── README.md           # Project overview, build instructions, and CLI runbook
+├── CHANGELOG.md        # Keep a Changelog history
+├── PROJECT_MAP.md      # Living codebase map
+└── src/
+    ├── main.rs         # Composition root: CLI parsing, logging, headless vs GUI orchestration
+    ├── config.rs       # CliArgs & validated RdpConfig (SRP)
+    ├── error.rs        # Typed RdpClientError enum via thiserror
+    ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
+    ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
+    ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities handshake
+    ├── input.rs        # Winit mouse/keyboard/wheel -> IronRDP FastPathInputEvent translator
+    ├── renderer.rs     # FramebufferSink trait, WatchFramebufferSink, and PNG export
+    ├── session.rs      # ActiveStage PDU loop, DecodedImage updates, and graceful shutdown
+    └── gui.rs          # Winit ApplicationHandler + Softbuffer software framebuffer window
+```
+
+## 2. Data & Telemetry Flow
+
+1. **Startup & Config**: `main.rs` parses `CliArgs` -> `RdpConfig::from_cli`.
+2. **Handshake (`connector.rs`)**:
+   - `TcpStream::connect` -> `TokioFramed`
+   - `connect_begin` (X.224 Negotiation)
+   - `tls::upgrade_to_tls` (`rustls` TLS upgrade + SPKI extraction)
+   - `connect_finalize` (CredSSP/NLA via `sspi`, MCS Connect, Channel Join, Licensing, Capabilities)
+3. **Active Session (`session.rs`)**:
+   - Reads server PDUs via `framed.read_pdu()` -> `ActiveStage::process` -> updates `DecodedImage` (`PixelFormat::RgbA32`).
+   - Publishes `FrameSnapshot` to `FramebufferSink` (`WatchFramebufferSink`).
+   - Receives `FastPathInputEvent` batches from `mpsc::UnboundedReceiver` -> `ActiveStage::process_fastpath_input` -> writes encoded frames to server.
+4. **Presentation (`gui.rs` / `renderer.rs`)**:
+   - `WatchFramebufferSink` updates `watch::Sender<Option<Arc<FrameSnapshot>>>` and optionally saves PNG (`--screenshot`).
+   - `RdpWindowApp` wakes on `RdpUiEvent::FrameUpdated`, converts RGBA32 to `0x00RRGGBB` `u32`, and presents via `softbuffer::Surface`.
+   - Window keyboard/mouse events pass through `InputTranslator` -> `mpsc::UnboundedSender`.
+
+## 3. CLI & Interface Contract
+
+- Binary: `rust-rdp-client`
+- Flags: `--host`, `--port`, `--username`, `--password`, `--domain`, `--width`, `--height`, `--security [auto|nla|tls]`, `--headless`, `--screenshot <PATH>`
