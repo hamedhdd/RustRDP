@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-06
+
+### Fixed
+- Fixed **Verify server certificate** (and Connecting / Reconnecting / Error) dialog cards stretching vertically and overflowing horizontally: replaced `ui.centered_and_justified` with compact `Align2::CENTER_CENTER` cards (`.auto_sized()` in embedded mode) and split 32-byte SHA-256 fingerprints into two balanced 16-byte lines so buttons sit directly below the fingerprint box.
+
 ## [0.11.0] - 2026-12-06
 
 ### Added

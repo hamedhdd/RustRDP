@@ -416,92 +416,94 @@ impl ActiveSessionWindow {
     fn render_connecting_screen(&mut self, ctx: &egui::Context, keep_open: &mut bool) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |_| {});
+        egui::Area::new(egui::Id::new(("rdp_connecting_card", self.viewport_id)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 self.render_connecting_card(ui, keep_open);
             });
     }
 
     fn render_connecting_card(&self, ui: &mut egui::Ui, keep_open: &mut bool) {
-        ui.centered_and_justified(|ui| {
-            egui::Frame::new()
-                .fill(CARD_BG)
-                .stroke(Stroke::new(1.0, STROKE_CONTROL))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("Connecting to {}", self.active_addr))
-                                .size(14.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Negotiating TLS and signing in")
-                                .size(12.5)
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.add_space(16.0);
-                        if ui
-                            .add_sized([96.0, 32.0], egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            *keep_open = false;
-                        }
-                    });
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0, STROKE_CONTROL))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Connecting to {}", self.active_addr))
+                            .size(14.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Negotiating TLS and signing in")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(16.0);
+                    if ui
+                        .add_sized([96.0, 32.0], egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        *keep_open = false;
+                    }
                 });
-        });
+            });
     }
 
     fn render_error_screen(&mut self, ctx: &egui::Context, err: &str, keep_open: &mut bool) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |_| {});
+        egui::Area::new(egui::Id::new(("rdp_error_card", self.viewport_id)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 self.render_error_card(ui, err, keep_open);
             });
     }
 
     fn render_error_card(&self, ui: &mut egui::Ui, err: &str, keep_open: &mut bool) {
-        ui.centered_and_justified(|ui| {
-            egui::Frame::new()
-                .fill(CARD_BG)
-                .stroke(Stroke::new(1.0, ERR_BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_max_width(440.0);
-                    ui.label(
-                        RichText::new("Connection ended")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(ERR_BG)
-                        .stroke(Stroke::new(1.0, ERR_BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(err).size(13.0).color(ERR_TEXT));
-                        });
-                    ui.add_space(16.0);
-                    let close_btn = egui::Button::new(
-                        RichText::new("Close window").size(13.0).color(ACCENT_TEXT),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(egui::vec2(120.0, 32.0));
-                    if ui.add(close_btn).clicked() {
-                        *keep_open = false;
-                    }
-                });
-        });
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0, ERR_BORDER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new("Connection ended")
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(ERR_BG)
+                    .stroke(Stroke::new(1.0, ERR_BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(err).size(13.0).color(ERR_TEXT)).wrap());
+                    });
+                ui.add_space(16.0);
+                let close_btn = egui::Button::new(
+                    RichText::new("Close window").size(13.0).color(ACCENT_TEXT),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(egui::vec2(120.0, 32.0));
+                if ui.add(close_btn).clicked() {
+                    *keep_open = false;
+                }
+            });
     }
 
     fn render_certificate_screen(
@@ -513,6 +515,9 @@ impl ActiveSessionWindow {
     ) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |_| {});
+        egui::Area::new(egui::Id::new(("rdp_cert_card", self.viewport_id)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 self.render_certificate_card(ui, expected_fp, actual_fp, outcome);
             });
@@ -526,33 +531,35 @@ impl ActiveSessionWindow {
         outcome: &mut SessionViewportOutcome,
     ) {
         let cert_changed = expected_fp.is_some();
-        ui.centered_and_justified(|ui| {
-            egui::Frame::new()
-                .fill(CARD_BG)
-                .stroke(Stroke::new(
-                    1.0,
-                    if cert_changed {
-                        ERR_BORDER
+        let actual_formatted = format_fingerprint_two_lines(actual_fp);
+
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(
+                1.0,
+                if cert_changed {
+                    ERR_BORDER
+                } else {
+                    STROKE_CONTROL
+                },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_width(456.0);
+                ui.label(
+                    RichText::new(if cert_changed {
+                        "Server certificate changed"
                     } else {
-                        STROKE_CONTROL
-                    },
-                ))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_max_width(480.0);
-                    ui.label(
-                        RichText::new(if cert_changed {
-                            "Server certificate changed"
-                        } else {
-                            "Verify server certificate"
-                        })
-                        .size(17.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
+                        "Verify server certificate"
+                    })
+                    .size(17.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
                         RichText::new(if cert_changed {
                             format!(
                                 "The TLS certificate presented by {} does not match the previously trusted fingerprint. Only continue if the server certificate was intentionally renewed.",
@@ -566,72 +573,75 @@ impl ActiveSessionWindow {
                         })
                         .size(12.5)
                         .color(if cert_changed { ERR_TEXT } else { TEXT_SECONDARY }),
-                    );
-                    ui.add_space(12.0);
-                    egui::Frame::new()
-                        .fill(if cert_changed { ERR_BG } else { CONTROL_BG })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if cert_changed {
-                                ERR_BORDER
-                            } else {
-                                STROKE_CONTROL
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(if cert_changed { ERR_BG } else { CONTROL_BG })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if cert_changed {
+                            ERR_BORDER
+                        } else {
+                            STROKE_CONTROL
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("SHA-256 fingerprint")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&actual_formatted)
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(TEXT_PRIMARY),
+                        );
+                        if let Some(prev) = expected_fp {
+                            let prev_formatted = format_fingerprint_two_lines(prev);
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("SHA-256 fingerprint")
+                                RichText::new("Previously trusted")
                                     .size(11.5)
                                     .color(TEXT_MUTED),
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(2.0);
                             ui.label(
-                                RichText::new(actual_fp)
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY),
+                                RichText::new(prev_formatted)
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_SECONDARY),
                             );
-                            if let Some(prev) = expected_fp {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("Previously trusted")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(prev)
-                                        .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_SECONDARY),
-                                );
-                            }
-                        });
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        let trust_btn = egui::Button::new(
-                            RichText::new("Trust and connect")
-                                .size(13.0)
-                                .color(ACCENT_TEXT),
-                        )
-                        .fill(ACCENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(egui::vec2(144.0, 32.0));
-                        if ui.add(trust_btn).clicked() {
-                            *outcome =
-                                SessionViewportOutcome::TrustCertificate(actual_fp.to_owned());
-                        }
-                        if ui
-                            .add_sized([92.0, 32.0], egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            *outcome = SessionViewportOutcome::Close;
                         }
                     });
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let trust_btn = egui::Button::new(
+                        RichText::new("Trust and connect")
+                            .size(13.0)
+                            .color(ACCENT_TEXT),
+                    )
+                    .fill(ACCENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(egui::vec2(144.0, 32.0));
+                    if ui.add(trust_btn).clicked() {
+                        *outcome =
+                            SessionViewportOutcome::TrustCertificate(actual_fp.to_owned());
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized([92.0, 32.0], egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        *outcome = SessionViewportOutcome::Close;
+                    }
                 });
-        });
+            });
     }
 
     fn render_reconnecting_screen(
@@ -645,6 +655,9 @@ impl ActiveSessionWindow {
     ) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(LAYER_BG))
+            .show(ctx, |_| {});
+        egui::Area::new(egui::Id::new(("rdp_reconnect_card", self.viewport_id)))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 self.render_reconnecting_card(
                     ctx,
@@ -677,61 +690,59 @@ impl ActiveSessionWindow {
         let secs_left = retry_at.saturating_duration_since(now).as_secs() + 1;
         ctx.request_repaint_after(Duration::from_millis(250));
 
-        ui.centered_and_justified(|ui| {
-            egui::Frame::new()
-                .fill(CARD_BG)
-                .stroke(Stroke::new(1.0, STROKE_CONTROL))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_max_width(420.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("Reconnecting to {}", self.active_addr))
-                                .size(15.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Attempt {attempt} of {max_attempts} · retrying in {secs_left}s"
-                            ))
-                            .font(FontId::new(12.5, FontFamily::Monospace))
-                            .color(ACCENT),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(last_error)
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            let retry_btn = egui::Button::new(
-                                RichText::new("Reconnect now")
-                                    .size(13.0)
-                                    .color(ACCENT_TEXT),
-                            )
-                            .fill(ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(egui::vec2(126.0, 32.0));
-                            if ui.add(retry_btn).clicked() {
-                                *outcome = SessionViewportOutcome::ReconnectNow;
-                            }
-                            if ui
-                                .add_sized([88.0, 32.0], egui::Button::new("Cancel"))
-                                .clicked()
-                            {
-                                *outcome = SessionViewportOutcome::Close;
-                            }
-                        });
+        egui::Frame::new()
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0, STROKE_CONTROL))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_width(420.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Reconnecting to {}", self.active_addr))
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Attempt {attempt} of {max_attempts} · retrying in {secs_left}s"
+                        ))
+                        .font(FontId::new(12.5, FontFamily::Monospace))
+                        .color(ACCENT),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(last_error).size(12.0).color(TEXT_MUTED))
+                            .wrap(),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let retry_btn = egui::Button::new(
+                            RichText::new("Reconnect now")
+                                .size(13.0)
+                                .color(ACCENT_TEXT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(126.0, 32.0));
+                        if ui.add(retry_btn).clicked() {
+                            *outcome = SessionViewportOutcome::ReconnectNow;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([88.0, 32.0], egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            *outcome = SessionViewportOutcome::Close;
+                        }
                     });
                 });
-        });
+            });
     }
 
     /// Renders the session when running inside single-window embedded viewport mode
@@ -744,8 +755,8 @@ impl ActiveSessionWindow {
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut open)
                     .collapsible(false)
-                    .resizable(true)
-                    .default_size(Vec2::new(480.0, 260.0))
+                    .auto_sized()
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let mut keep = true;
                         self.render_connecting_card(ui, &mut keep);
@@ -769,8 +780,8 @@ impl ActiveSessionWindow {
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut open)
                     .collapsible(false)
-                    .resizable(true)
-                    .default_size(Vec2::new(540.0, 340.0))
+                    .auto_sized()
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         self.render_certificate_card(
                             ui,
@@ -797,8 +808,8 @@ impl ActiveSessionWindow {
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut open)
                     .collapsible(false)
-                    .resizable(true)
-                    .default_size(Vec2::new(480.0, 280.0))
+                    .auto_sized()
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         self.render_reconnecting_card(
                             ctx,
@@ -824,8 +835,8 @@ impl ActiveSessionWindow {
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut still_open)
                     .collapsible(false)
-                    .resizable(true)
-                    .default_size(Vec2::new(500.0, 280.0))
+                    .auto_sized()
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         self.render_error_card(ui, &err, &mut keep);
                     });
@@ -1421,4 +1432,15 @@ fn map_pointer(pos: Pos2, image_rect: Rect, tex_size: Vec2) -> Option<(u16, u16)
         .round()
         .clamp(0.0, (tex_size.y - 1.0).max(0.0)) as u16;
     Some((x, y))
+}
+
+/// Splits a 32-byte colon-separated SHA-256 fingerprint into two balanced 16-byte lines
+/// so it fits cleanly inside dialog cards without horizontal overflow.
+fn format_fingerprint_two_lines(fp: &str) -> String {
+    let pairs: Vec<&str> = fp.split(':').collect();
+    if pairs.len() == 32 {
+        format!("{}\n{}", pairs[..16].join(":"), pairs[16..].join(":"))
+    } else {
+        fp.to_owned()
+    }
 }
