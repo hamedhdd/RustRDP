@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironrdp::cliprdr::backend::ClipboardMessage;
+use ironrdp::cliprdr::pdu::ClipboardPdu;
 use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::core::WriteBuf;
@@ -13,12 +13,12 @@ use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput};
-use ironrdp::svc::ChannelFlags;
+use ironrdp::svc::{ChannelFlags, SvcMessage, SvcProcessorMessages};
 use ironrdp_tokio::{single_sequence_step, FramedRead, FramedWrite};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::clipboard::ClipboardSharedState;
+use crate::clipboard::{ClipAction, ClipboardSharedState};
 use crate::connector::ConnectedSession;
 use crate::error::Result;
 use crate::monitors::{build_display_control_layout, MonitorInfo};
@@ -39,7 +39,7 @@ pub enum SessionCommand {
 pub async fn run_active_session(
     connected: ConnectedSession,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-    mut clip_rx: mpsc::UnboundedReceiver<ClipboardMessage>,
+    mut clip_rx: mpsc::UnboundedReceiver<ClipAction>,
     clipboard_state: Option<Arc<ClipboardSharedState>>,
     mut sink: Box<dyn FramebufferSink>,
 ) -> Result<()> {
@@ -105,10 +105,10 @@ pub async fn run_active_session(
                     SessionCommand::SyncClipboardNow => {
                         if let Some(ref state) = clipboard_state {
                             if let Some(formats) = state.poll_local_clipboard_change() {
-                                handle_clipboard_message(
+                                handle_clipboard_action(
                                     &mut active_stage,
                                     &mut framed,
-                                    ClipboardMessage::SendInitiateCopy(formats),
+                                    ClipAction::InitiateCopy(formats),
                                 )
                                 .await?;
                             }
@@ -141,17 +141,17 @@ pub async fn run_active_session(
                 }
             }
 
-            Some(clip_msg) = clip_rx.recv() => {
-                handle_clipboard_message(&mut active_stage, &mut framed, clip_msg).await?;
+            Some(clip_action) = clip_rx.recv() => {
+                handle_clipboard_action(&mut active_stage, &mut framed, clip_action).await?;
             }
 
             _ = clip_poll.tick(), if clipboard_state.is_some() => {
                 if let Some(ref state) = clipboard_state {
                     if let Some(formats) = state.poll_local_clipboard_change() {
-                        handle_clipboard_message(
+                        handle_clipboard_action(
                             &mut active_stage,
                             &mut framed,
-                            ClipboardMessage::SendInitiateCopy(formats),
+                            ClipAction::InitiateCopy(formats),
                         )
                         .await?;
                     }
@@ -189,10 +189,10 @@ pub async fn run_active_session(
     Ok(())
 }
 
-async fn handle_clipboard_message<S>(
+async fn handle_clipboard_action<S>(
     active_stage: &mut ActiveStage,
     framed: &mut ironrdp_tokio::Framed<S>,
-    msg: ClipboardMessage,
+    action: ClipAction,
 ) -> Result<()>
 where
     S: FramedWrite + Send + Sync,
@@ -202,13 +202,15 @@ where
             return Ok(());
         };
 
-        match msg {
-            ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
-            ClipboardMessage::SendFormatData(response) => cliprdr.submit_format_data(response),
-            ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
-            ClipboardMessage::Error(err) => {
-                warn!(error = %err, "clipboard backend reported error");
-                return Ok(());
+        match action {
+            ClipAction::InitiateCopy(formats) => cliprdr.initiate_copy(&formats),
+            ClipAction::FormatData(response) => cliprdr.submit_format_data(response),
+            ClipAction::InitiatePaste(format) => cliprdr.initiate_paste(format),
+            ClipAction::FileContentsResponse(response) => cliprdr.submit_file_contents(response),
+            ClipAction::FileContentsRequest(request) => {
+                let pdu = ClipboardPdu::FileContentsRequest(request);
+                let msg = SvcMessage::from(pdu).with_flags(ChannelFlags::SHOW_PROTOCOL);
+                Ok(SvcProcessorMessages::<CliprdrClient>::new(vec![msg]))
             }
         }
     };
@@ -216,7 +218,9 @@ where
     match svc_messages {
         Ok(messages) => {
             let frame = active_stage.process_svc_processor_messages(messages)?;
-            framed.write_all(&frame).await?;
+            if !frame.is_empty() {
+                framed.write_all(&frame).await?;
+            }
         }
         Err(err) => {
             warn!(error = %err, "failed to encode CLIPRDR message");

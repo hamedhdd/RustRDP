@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-07
+
+### Added
+- **Bidirectional File & Folder Clipboard Copy/Paste (`CLIPRDR`)** (`src/clipboard.rs`, `src/session.rs`):
+  - Advertises `STREAM_FILECLIP_ENABLED`, `FILECLIP_NO_FILE_PATHS`, and `HUGE_FILE_SUPPORT_ENABLED`.
+  - **Local → Remote**: Reads Win32 `CF_HDROP` (`DROPFILES`), recursively builds `FileGroupDescriptorW` (`PackedFileList`), and streams file sizes/data chunks in response to remote `FileContentsRequest` PDUs.
+  - **Remote → Local**: Detects remote `FileGroupDescriptorW`, downloads files/folders in 256 KiB `FileContentsRequest` chunks into a sanitized `%TEMP%\RustRDP_Clip\` staging directory (rejecting path traversal), and writes a native Win32 `CF_HDROP` payload to the local clipboard so `Ctrl+V` pastes directly in local Explorer.
+
 ## [0.11.4] - 2026-12-07
 
 ### Fixed
