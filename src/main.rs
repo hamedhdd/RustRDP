@@ -105,7 +105,7 @@ fn run() -> Result<()> {
         return local.block_on(&rt, async move {
             let connected = connect_rdp(&cfg, None, None, false).await?;
             let sink = Box::new(SharedFramebufferSink::new(fb, cfg.screenshot.clone(), None));
-            run_active_session(connected, cmd_rx, clip_rx, sink).await
+            run_active_session(connected, cmd_rx, clip_rx, None, sink).await
         });
     }
 

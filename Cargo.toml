@@ -16,7 +16,6 @@ egui_software_backend = { version = "0.0.2", default-features = false, features 
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core", "cliprdr", "rdpdr", "rdpsnd", "displaycontrol", "dvc", "svc", "qoi", "qoiz"] }
-ironrdp-cliprdr-native = "0.4.0"
 ironrdp-tls = { version = "0.2.0", features = ["rustls"] }
 ironrdp-tokio = "0.7.0"
 serde = { version = "1", features = ["derive"] }
@@ -28,7 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { version = "27.0.1", default-features = false, features = ["vulkan", "gles", "metal"] }

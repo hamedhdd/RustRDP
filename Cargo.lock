@@ -2377,18 +2377,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ironrdp-cliprdr-native"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c61d3a6a090154ff3c7f7eaa3a17d7e01c6858edb3a609f37d01d87c1be33cf"
-dependencies = [
- "ironrdp-cliprdr",
- "ironrdp-core",
- "tracing",
- "windows 0.61.3",
-]
-
-[[package]]
 name = "ironrdp-connector"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4136,7 +4124,6 @@ dependencies = [
  "egui_software_backend",
  "image",
  "ironrdp",
- "ironrdp-cliprdr-native",
  "ironrdp-tls",
  "ironrdp-tokio",
  "serde",

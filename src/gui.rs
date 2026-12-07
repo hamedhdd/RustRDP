@@ -338,10 +338,11 @@ impl RdpClientApp {
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        let clipboard_factory = if cfg.resources.clipboard {
-            self.clipboard_host.attach_session(clip_tx)
+        let (clipboard_factory, clipboard_state) = if cfg.resources.clipboard {
+            let (factory, state) = self.clipboard_host.attach_session(clip_tx);
+            (Some(factory), Some(state))
         } else {
-            None
+            (None, None)
         };
 
         session_window.attach_reconnection(cmd_tx, framebuffer.clone(), event_rx);
@@ -388,7 +389,7 @@ impl RdpClientApp {
                         cfg.screenshot.clone(),
                         Some(notify_redraw),
                     ));
-                    run_active_session(connected, cmd_rx, clip_rx, sink).await
+                    run_active_session(connected, cmd_rx, clip_rx, clipboard_state, sink).await
                 });
 
                 match result {

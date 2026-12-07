@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::connection_activation::ConnectionActivationState;
@@ -15,6 +18,7 @@ use ironrdp_tokio::{single_sequence_step, FramedRead, FramedWrite};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::clipboard::ClipboardSharedState;
 use crate::connector::ConnectedSession;
 use crate::error::Result;
 use crate::monitors::{build_display_control_layout, MonitorInfo};
@@ -34,6 +38,7 @@ pub async fn run_active_session(
     connected: ConnectedSession,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     mut clip_rx: mpsc::UnboundedReceiver<ClipboardMessage>,
+    clipboard_state: Option<Arc<ClipboardSharedState>>,
     mut sink: Box<dyn FramebufferSink>,
 ) -> Result<()> {
     let ConnectedSession { mut framed, result } = connected;
@@ -43,6 +48,8 @@ pub async fn run_active_session(
     let mut image = DecodedImage::new(PixelFormat::RgbA32, width, height);
     let mut active_stage = ActiveStage::new(result);
     let mut sent_initial_full_frame = false;
+    let mut clip_poll = tokio::time::interval(Duration::from_millis(200));
+    clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -122,6 +129,19 @@ pub async fn run_active_session(
 
             Some(clip_msg) = clip_rx.recv() => {
                 handle_clipboard_message(&mut active_stage, &mut framed, clip_msg).await?;
+            }
+
+            _ = clip_poll.tick(), if clipboard_state.is_some() => {
+                if let Some(ref state) = clipboard_state {
+                    if let Some(formats) = state.poll_local_clipboard_change() {
+                        handle_clipboard_message(
+                            &mut active_stage,
+                            &mut framed,
+                            ClipboardMessage::SendInitiateCopy(formats),
+                        )
+                        .await?;
+                    }
+                }
             }
 
             pdu_res = framed.read_pdu() => {

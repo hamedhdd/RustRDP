@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.3] - 2026-12-07
+
+### Fixed
+- Replaced `ironrdp-cliprdr-native` (`WinClipboard`) with a dedicated pure-Rust `DirectCliprdrBackend` in `src/clipboard.rs` using Win32 `GetClipboardSequenceNumber` + `CF_UNICODETEXT`:
+  - Fixes `CLIPRDR` stalling in `Initialization` when the local clipboard is empty at connect time (always answers `MonitorReady` with a valid format list so `CliprdrState::Ready` is guaranteed).
+  - Fixes Local → Remote clipboard updates being silently dropped by `ironrdp-cliprdr-native`'s hidden-window `window_is_active` bug.
+  - Fixes Remote → Local paste failures and nested-RDP `WM_RENDERFORMAT` deadlocks by eagerly fetching remote text on `FormatList` and writing directly to the Windows clipboard with retry.
+
 ## [0.11.2] - 2026-12-07
 
 ### Fixed
