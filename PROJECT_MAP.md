@@ -19,7 +19,7 @@ rust-rdp-client/
     ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError enum via thiserror
-    ├── graphics.rs     # Multi-tier graphics probe & fallback: wgpu (DX12/Vulkan/WARP) -> pure-Rust CPU GDI software backend
+    ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
@@ -32,7 +32,7 @@ rust-rdp-client/
     ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP/Disconnect commands
     ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, icon-only RDP connection bar + Connection Quality popover)
     ├── software_host.rs  # Direct zero-copy Win32 GDI BitBlt host (winit + softbuffer present_with_damage + egui chrome)
-    ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + legacy migration
+    ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + renderer/VSync settings + legacy migration
     ├── theme.rs        # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
     └── gui.rs          # Windows 11 Devices gallery main window, Add/Edit PC flow, and multi-session orchestration
 ```
@@ -58,5 +58,5 @@ rust-rdp-client/
 ## 3. CLI & Interface Contract
 
 - Binary: `RustRDP` (`target/release/RustRDP.exe`)
-- Environment Overrides: `RUSTRDP_RENDERER=[auto|wgpu|software]`
+- Environment Overrides: `RUSTRDP_RENDERER=[auto|dx12|vulkan|opengl|gles|warp|software]`
 - Flags: `--host`, `--port`, `--username`, `--password`, `--domain`, `--width`, `--height`, `--security [auto|nla|tls]`, `--fullscreen`, `--headless`, `--screenshot <PATH>`

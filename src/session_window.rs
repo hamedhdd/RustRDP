@@ -97,6 +97,7 @@ pub struct ActiveSessionWindow {
     /// Never written to disk.
     pub session_config: RdpConfig,
     pub codec_label: String,
+    pub renderer_label: String,
     pub direct_blit_mode: bool,
     pub direct_blit_target: Option<DirectBlitTarget>,
     pub pending_outcome: SessionViewportOutcome,
@@ -162,6 +163,7 @@ impl ActiveSessionWindow {
             start_fullscreen,
             session_config,
             codec_label,
+            renderer_label: String::new(),
             direct_blit_mode: false,
             direct_blit_target: None,
             pending_outcome: SessionViewportOutcome::KeepOpen,
@@ -1808,6 +1810,14 @@ impl ActiveSessionWindow {
                         info_kv_row(ui, "Frame rate", &format!("{fps} fps"), true);
                         info_kv_row(ui, "Codec", &self.codec_label, false);
                         info_kv_row(ui, "Security", security, false);
+                        if !self.renderer_label.is_empty() {
+                            let short_renderer = self
+                                .renderer_label
+                                .split(" (")
+                                .next()
+                                .unwrap_or(&self.renderer_label);
+                            info_kv_row(ui, "Renderer", short_renderer, false);
+                        }
                         if self.target_monitors.len() > 1 {
                             info_kv_row(
                                 ui,

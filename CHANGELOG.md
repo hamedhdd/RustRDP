@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-07
+
+### Added
+- **Selectable Graphics Backends & Present/VSync Modes (`Cargo.toml`, `src/graphics.rs`, `src/storage.rs`, `src/gui.rs`, `src/session_window.rs`)**:
+  - Enabled all native Windows rendering engines inside the single standalone binary:
+    - **Auto (recommended)** — automatic hardware DX12/Vulkan probe with seamless CPU Direct GDI fallback.
+    - **DirectX 12 (`wgpu`)** — hardware DirectX 12.
+    - **Vulkan (`wgpu`)** — native Vulkan hardware GPU.
+    - **OpenGL (`glow`)** — direct native OpenGL (`eframe::Renderer::Glow`, bypassing `wgpu` layers for lightweight partial texture updates).
+    - **OpenGL ES (`wgpu`)** — OpenGL / ANGLE backend via `wgpu`.
+    - **DirectX 12 WARP** — Microsoft WARP DX12 software GPU adapter.
+    - **CPU Direct GDI (`BitBlt`)** — pure-Rust zero-copy `softbuffer` Win32 GDI fast-path with dirty-rectangle presentation.
+  - Added a **Rendering backend** ComboBox and **Present / VSync** ComboBox (`Auto · No VSync`, `Immediate`, `Mailbox`, `VSync · FIFO`) at the top of **Settings**, persisted in `profiles.json` with a one-click **Apply & restart** button and a live **Detected GPU adapters** list (with **Rescan**).
+  - Automatic safe fallback: if a user-selected GPU mode fails to initialize on the host (or inside a GPU-less RDP session), RustRDP automatically falls back to CPU Direct GDI with a clear startup banner notice so the user can never be locked out.
+  - Added the active **Renderer** name to the in-session **Connection quality** popover for effortless side-by-side comparison while testing modes.
+
 ## [0.13.1] - 2026-12-07
 
 ### Fixed

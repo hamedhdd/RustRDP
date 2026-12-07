@@ -17,6 +17,10 @@ use crate::clipboard::NativeClipboardHost;
 use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
 use crate::connector::connect_rdp;
 use crate::error::{RdpClientError, Result};
+use crate::graphics::{
+    list_detected_adapters, restart_current_process, PresentModePreference, RendererPreference,
+    RuntimeGraphicsInfo,
+};
 use crate::monitors::{
     combined_bounds, enumerate_monitors, resolve_selected_monitors, MonitorInfo, MonitorMode,
 };
@@ -164,13 +168,13 @@ pub struct RdpClientApp {
 
     theme_applied: bool,
     cli_auto_connect: Option<(PcProfile, String)>,
-    graphics_backend_label: String,
+    graphics_info: RuntimeGraphicsInfo,
     direct_blit_mode: bool,
     last_direct_blit_target: Option<DirectBlitTarget>,
 }
 
 impl RdpClientApp {
-    pub fn new(args: &CliArgs, graphics_backend_label: String) -> Self {
+    pub fn new(args: &CliArgs, graphics_info: RuntimeGraphicsInfo) -> Self {
         let mut store = storage::load_profiles();
         let monitors = enumerate_monitors();
 
@@ -213,14 +217,14 @@ impl RdpClientApp {
             connect_prompt: None,
             rdp_import_path: None,
             banner_error: None,
-            banner_notice: None,
+            banner_notice: graphics_info.startup_notice.clone(),
             next_session_seq: 1,
             sessions: Vec::new(),
             card_texture: None,
             clipboard_host: NativeClipboardHost::new(),
             theme_applied: false,
             cli_auto_connect,
-            graphics_backend_label,
+            graphics_info,
             direct_blit_mode: false,
             last_direct_blit_target: None,
         }
@@ -326,6 +330,7 @@ impl RdpClientApp {
             placeholder_ev_rx,
         );
         session_window.direct_blit_mode = self.direct_blit_mode;
+        session_window.renderer_label = self.graphics_info.active_backend_label.clone();
 
         match self.spawn_session_worker(ctx, &mut session_window, trusted_fingerprint, seq) {
             Ok(()) => {
@@ -611,7 +616,7 @@ impl RdpClientApp {
                             self.render_devices_gallery(ctx, ui);
                         }
                         NavSection::Settings => {
-                            self.render_settings_page(ui);
+                            self.render_settings_page(ctx, ui);
                         }
                     }
                 }
@@ -1820,7 +1825,7 @@ impl RdpClientApp {
         }
     }
 
-    fn render_settings_page(&mut self, ui: &mut egui::Ui) {
+    fn render_settings_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.set_max_width(680.0);
         ui.label(
             RichText::new("Settings")
@@ -1829,6 +1834,202 @@ impl RdpClientApp {
                 .color(TEXT_PRIMARY),
         );
         ui.add_space(16.0);
+
+        draw_fluent_card(ui, "Graphics renderer", |ui| {
+            // Active backend readout
+            ui.horizontal(|ui| {
+                let (dot_r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 4.0, LIVE_GREEN);
+                ui.label(
+                    RichText::new("Active")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.graphics_info.active_backend_label)
+                        .font(FontId::new(12.5, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                );
+            });
+            ui.add_space(12.0);
+
+            // Renderer mode selector combobox
+            let prev_renderer = self.store.renderer_preference;
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(148.0, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Rendering backend")
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                    },
+                );
+                egui::ComboBox::from_id_salt("settings_renderer_mode")
+                    .width(292.0)
+                    .selected_text(self.store.renderer_preference.label())
+                    .show_ui(ui, |ui| {
+                        for &mode in RendererPreference::ALL {
+                            ui.selectable_value(
+                                &mut self.store.renderer_preference,
+                                mode,
+                                mode.label(),
+                            );
+                        }
+                    });
+            });
+            if self.store.renderer_preference != prev_renderer {
+                storage::save_profiles(&self.store);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(self.store.renderer_preference.description())
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(12.0);
+
+            // Presentation / VSync mode selector combobox (GPU backends)
+            let prev_present = self.store.present_mode;
+            let gpu_present_enabled = self.store.renderer_preference.uses_gpu_present_mode();
+            ui.add_enabled_ui(gpu_present_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(148.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Present / VSync")
+                                    .size(13.0)
+                                    .color(if gpu_present_enabled {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            );
+                        },
+                    );
+                    egui::ComboBox::from_id_salt("settings_present_mode")
+                        .width(292.0)
+                        .selected_text(self.store.present_mode.label())
+                        .show_ui(ui, |ui| {
+                            for &pm in PresentModePreference::ALL {
+                                ui.selectable_value(&mut self.store.present_mode, pm, pm.label());
+                            }
+                        });
+                });
+            });
+            if self.store.present_mode != prev_present {
+                storage::save_profiles(&self.store);
+            }
+            if !gpu_present_enabled {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Present / VSync applies to GPU backends (DX12, Vulkan, OpenGL).")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+
+            // Show immediate Apply & restart action whenever saved choice differs from running backend
+            let pending_restart = self.store.renderer_preference
+                != self.graphics_info.active_renderer_pref
+                || (self.store.renderer_preference.uses_gpu_present_mode()
+                    && self.store.present_mode != self.graphics_info.active_present_mode);
+            if pending_restart {
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(CONTROL_BG)
+                    .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Restart required to apply the new renderer settings")
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let restart_btn = egui::Button::new(
+                                        RichText::new("Apply & restart")
+                                            .size(12.5)
+                                            .color(ACCENT_TEXT),
+                                    )
+                                    .fill(ACCENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(egui::vec2(124.0, 28.0));
+                                    if ui.add(restart_btn).clicked() {
+                                        storage::save_profiles(&self.store);
+                                        match restart_current_process() {
+                                            Ok(()) => {
+                                                for s in &self.sessions {
+                                                    if let Ok(g) = s.lock() {
+                                                        g.request_disconnect();
+                                                    }
+                                                }
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Close,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                self.banner_error = Some(format!(
+                                                    "Settings saved, but automatic restart failed: {err}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+
+            // Detected adapters summary so the user knows which GPU backends exist on this machine
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Detected GPU adapters")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Rescan").size(11.5))
+                                .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                    {
+                        self.graphics_info.detected_adapters = list_detected_adapters();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if self.graphics_info.detected_adapters.is_empty() {
+                ui.label(
+                    RichText::new("No hardware GPU adapters reported (CPU Direct GDI recommended)")
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                for adapter in &self.graphics_info.detected_adapters {
+                    ui.label(
+                        RichText::new(adapter)
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(12.0);
 
         draw_fluent_card(ui, "Detected monitors", |ui| {
             draw_monitor_topology_preview(ui, &self.monitors, &self.monitors);
@@ -1849,24 +2050,6 @@ impl RdpClientApp {
             if ui.button("Refresh displays").clicked() {
                 self.monitors = enumerate_monitors();
             }
-        });
-
-        ui.add_space(12.0);
-
-        draw_fluent_card(ui, "Graphics renderer", |ui| {
-            ui.label(
-                RichText::new(&self.graphics_backend_label)
-                    .font(FontId::new(12.5, FontFamily::Monospace))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Automatically uses hardware acceleration when available, or CPU software rendering inside GPU-less Remote Desktop sessions.",
-                )
-                .size(12.0)
-                .color(TEXT_SECONDARY),
-            );
         });
 
         ui.add_space(12.0);

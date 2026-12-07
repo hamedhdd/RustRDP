@@ -14,6 +14,7 @@ use winit::window::{Window, WindowId};
 
 use crate::config::CliArgs;
 use crate::error::{RdpClientError, Result};
+use crate::graphics::RuntimeGraphicsInfo;
 use crate::gui::RdpClientApp;
 use crate::renderer::SharedFramebuffer;
 
@@ -38,7 +39,7 @@ enum SoftwareEvent {
 
 struct SoftwareHostApp {
     args: CliArgs,
-    backend_label: String,
+    graphics_info: RuntimeGraphicsInfo,
     viewport_builder: ViewportBuilder,
     egui_ctx: egui::Context,
     softbuffer_ctx: softbuffer::Context<OwnedDisplayHandle>,
@@ -61,7 +62,7 @@ struct SoftwareHostApp {
 impl SoftwareHostApp {
     fn new(
         args: CliArgs,
-        backend_label: String,
+        graphics_info: RuntimeGraphicsInfo,
         viewport_builder: ViewportBuilder,
         egui_ctx: egui::Context,
         softbuffer_ctx: softbuffer::Context<OwnedDisplayHandle>,
@@ -73,7 +74,7 @@ impl SoftwareHostApp {
 
         Self {
             args,
-            backend_label,
+            graphics_info,
             viewport_builder,
             egui_ctx,
             softbuffer_ctx,
@@ -392,7 +393,7 @@ impl ApplicationHandler<SoftwareEvent> for SoftwareHostApp {
             None,
             None,
         );
-        let mut app = RdpClientApp::new(&self.args, self.backend_label.clone());
+        let mut app = RdpClientApp::new(&self.args, self.graphics_info.clone());
         app.set_direct_blit_mode(true);
 
         window.request_redraw();
@@ -490,7 +491,7 @@ fn union_px_rects(a: Option<[usize; 4]>, b: Option<[usize; 4]>) -> Option<[usize
 /// Windows RDP sessions and servers.
 pub fn run_direct_software_gui(
     args: CliArgs,
-    backend_label: String,
+    graphics_info: RuntimeGraphicsInfo,
     viewport_builder: ViewportBuilder,
 ) -> Result<()> {
     let event_loop: EventLoop<SoftwareEvent> = EventLoop::with_user_event()
@@ -507,7 +508,7 @@ pub fn run_direct_software_gui(
         let _ = proxy.send_event(SoftwareEvent::Repaint { when });
     });
 
-    let mut host = SoftwareHostApp::new(args, backend_label, viewport_builder, egui_ctx, softbuffer_ctx);
+    let mut host = SoftwareHostApp::new(args, graphics_info, viewport_builder, egui_ctx, softbuffer_ctx);
     event_loop
         .run_app(&mut host)
         .map_err(|e| RdpClientError::Window(format!("software event loop error: {e}")))?;

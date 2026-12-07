@@ -1393,6 +1393,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_glow",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -4114,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "rust-rdp-client"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "clap",

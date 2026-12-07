@@ -1,6 +1,6 @@
 [package]
 name = "rust-rdp-client"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 description = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 license = "MIT OR Apache-2.0"
@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 bytemuck = "1"
 clap = { version = "4", features = ["derive", "env"] }
-eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu", "wayland", "x11"] }
 egui-winit = { version = "0.33.3", default-features = false, features = ["accesskit", "clipboard", "links", "wayland", "x11"] }
 egui_software_backend = { version = "0.0.2", default-features = false, features = ["std", "rayon"] }
 sha2 = "0.10"
@@ -31,7 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
-wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "gles"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]

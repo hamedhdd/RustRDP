@@ -7,6 +7,7 @@ use tracing::warn;
 use crate::config::{
     BandwidthPreset, ColorDepth, ExperienceConfig, LocalResourcesConfig, SecurityMode,
 };
+use crate::graphics::{PresentModePreference, RendererPreference};
 use crate::monitors::MonitorMode;
 
 fn default_color_depth() -> ColorDepth {
@@ -173,6 +174,10 @@ pub struct ProfileStore {
     pub sort_mode: SortMode,
     #[serde(default = "default_true")]
     pub grid_view: bool,
+    #[serde(default)]
+    pub renderer_preference: RendererPreference,
+    #[serde(default)]
+    pub present_mode: PresentModePreference,
 }
 
 impl Default for ProfileStore {
@@ -182,6 +187,8 @@ impl Default for ProfileStore {
             sort_asc: true,
             sort_mode: SortMode::NameAsc,
             grid_view: true,
+            renderer_preference: RendererPreference::Auto,
+            present_mode: PresentModePreference::AutoNoVsync,
         }
     }
 }
@@ -301,6 +308,8 @@ mod tests {
             sort_asc: true,
             sort_mode: SortMode::NameAsc,
             grid_view: true,
+            renderer_preference: RendererPreference::Vulkan,
+            present_mode: PresentModePreference::Mailbox,
         };
 
         save_store_to_path(&path, &store).expect("save store");
