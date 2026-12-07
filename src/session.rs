@@ -30,6 +30,8 @@ pub enum SessionCommand {
     Input(Vec<FastPathInputEvent>),
     Resize { width: u32, height: u32 },
     SetMonitorLayout(Vec<MonitorInfo>),
+    /// Immediately polls and flushes any recent local clipboard change before a remote Ctrl+V.
+    SyncClipboardNow,
 }
 
 /// Runs the active RDP session loop: decodes incoming server graphics/control PDUs,
@@ -97,6 +99,18 @@ pub async fn run_active_session(
                                 Err(err) => {
                                     warn!(error = %err, "failed to encode dynamic resize PDU");
                                 }
+                            }
+                        }
+                    }
+                    SessionCommand::SyncClipboardNow => {
+                        if let Some(ref state) = clipboard_state {
+                            if let Some(formats) = state.poll_local_clipboard_change() {
+                                handle_clipboard_message(
+                                    &mut active_stage,
+                                    &mut framed,
+                                    ClipboardMessage::SendInitiateCopy(formats),
+                                )
+                                .await?;
                             }
                         }
                     }

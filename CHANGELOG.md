@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.4] - 2026-12-07
+
+### Fixed
+- Fixed keyboard combinations (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+A`, `Ctrl+Z`, `Alt+F4`, `Shift+Tab`, etc.) and clipboard shortcuts not forwarding to the remote PC:
+  - Explicitly forwarded `egui::Event::Copy`, `Event::Paste`, and `Event::Cut` (which `egui-winit` intercepts instead of emitting `Event::Key`) as native `Ctrl+C`, `Ctrl+V`, and `Ctrl+X` scancode chords.
+  - Added immediate `SessionCommand::SyncClipboardNow` flush right before `Ctrl+V` so freshly copied local text is announced over `CLIPRDR` before the remote paste executes.
+  - Synced `Shift`, `Ctrl`, and `Alt` modifier scancodes **before** each key event (and used `physical_key.unwrap_or(key)` so shortcuts work across non-US keyboard layouts too), enabled natural key repeat, and disabled `egui` keyboard zoom (`Ctrl+=`/`Ctrl+-`/`Ctrl+0`).
+
 ## [0.11.3] - 2026-12-07
 
 ### Fixed

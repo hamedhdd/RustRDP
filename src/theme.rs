@@ -37,6 +37,8 @@ pub const ERR_TEXT: Color32 = Color32::from_rgb(255, 153, 164); // #FF99A4
 /// and applies the Windows 11 Fluent 2 Dark visual theme.
 pub fn configure_windows11_theme(ctx: &egui::Context) {
     load_native_fonts(ctx);
+    // Keep Ctrl+Plus / Ctrl+Minus / Ctrl+0 free for remote RDP sessions instead of UI zoom.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
     ctx.options_mut(|o| {
         o.theme_preference = ThemePreference::Dark;

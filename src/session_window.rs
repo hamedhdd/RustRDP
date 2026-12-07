@@ -1343,6 +1343,56 @@ impl ActiveSessionWindow {
         (hovered, clicked_disconnect, clicked_windowed)
     }
 
+    fn sync_modifiers(
+        &mut self,
+        target: egui::Modifiers,
+        pending: &mut Vec<ironrdp::pdu::input::fast_path::FastPathInputEvent>,
+    ) {
+        if target.shift != self.prev_modifiers.shift {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(false, 0x2A), target.shift),
+            );
+        }
+        if target.ctrl != self.prev_modifiers.ctrl {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(false, 0x1D), target.ctrl),
+            );
+        }
+        if target.alt != self.prev_modifiers.alt {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(false, 0x38), target.alt),
+            );
+        }
+        self.prev_modifiers = target;
+    }
+
+    fn emit_ctrl_chord(
+        &mut self,
+        key: egui::Key,
+        pending: &mut Vec<ironrdp::pdu::input::fast_path::FastPathInputEvent>,
+    ) {
+        let was_ctrl = self.prev_modifiers.ctrl;
+        if !was_ctrl {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(false, 0x1D), true),
+            );
+            self.prev_modifiers.ctrl = true;
+        }
+        pending.extend(self.translator.on_key(key, true));
+        pending.extend(self.translator.on_key(key, false));
+        if !was_ctrl {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(false, 0x1D), false),
+            );
+            self.prev_modifiers.ctrl = false;
+        }
+    }
+
     fn forward_input_events(
         &mut self,
         ctx: &egui::Context,
@@ -1355,6 +1405,13 @@ impl ActiveSessionWindow {
         let mut coalesced_move: Option<(u16, u16)> = None;
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
+        let keyboard_active = has_focus || self.is_fullscreen || !ctx.wants_keyboard_input();
+
+        // Always sync modifier state BEFORE key events so combos (Ctrl+A, Alt+F4, Shift+Tab, etc.)
+        // arrive on the remote PC with the modifier already held down.
+        if keyboard_active && modifiers != self.prev_modifiers {
+            self.sync_modifiers(modifiers, &mut pending);
+        }
 
         for ev in events {
             match ev {
@@ -1377,21 +1434,50 @@ impl ActiveSessionWindow {
                     }
                 }
                 egui::Event::MouseWheel { delta, .. } => {
-                    if has_focus {
+                    if keyboard_active {
                         pending.extend(self.translator.on_mouse_wheel(delta));
+                    }
+                }
+                // `egui-winit` intercepts Ctrl+C / Ctrl+V / Ctrl+X as Copy / Paste / Cut events
+                // instead of `Event::Key`; forward them explicitly as Ctrl+C / Ctrl+V / Ctrl+X!
+                egui::Event::Copy => {
+                    if keyboard_active {
+                        self.emit_ctrl_chord(egui::Key::C, &mut pending);
+                    }
+                }
+                egui::Event::Cut => {
+                    if keyboard_active {
+                        self.emit_ctrl_chord(egui::Key::X, &mut pending);
+                    }
+                }
+                egui::Event::Paste(_) => {
+                    if keyboard_active {
+                        // Flush any just-copied local clipboard text over CLIPRDR before sending Ctrl+V
+                        let _ = self.cmd_tx.send(SessionCommand::SyncClipboardNow);
+                        self.emit_ctrl_chord(egui::Key::V, &mut pending);
                     }
                 }
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
-                    repeat,
+                    modifiers: ev_mods,
                     ..
                 } => {
-                    if skip_fullscreen_keys && (key == egui::Key::F11 || key == egui::Key::F) {
+                    let effective_key = physical_key.unwrap_or(key);
+                    if skip_fullscreen_keys
+                        && (effective_key == egui::Key::F11 || effective_key == egui::Key::F)
+                    {
                         continue;
                     }
-                    if has_focus && !repeat {
-                        pending.extend(self.translator.on_key(key, pressed));
+                    if keyboard_active {
+                        if ev_mods != self.prev_modifiers {
+                            self.sync_modifiers(ev_mods, &mut pending);
+                        }
+                        if pressed && ev_mods.ctrl && effective_key == egui::Key::V {
+                            let _ = self.cmd_tx.send(SessionCommand::SyncClipboardNow);
+                        }
+                        pending.extend(self.translator.on_key(effective_key, pressed));
                     }
                 }
                 _ => {}
@@ -1405,26 +1491,8 @@ impl ActiveSessionWindow {
             }
         }
 
-        if has_focus && modifiers != self.prev_modifiers {
-            if modifiers.shift != self.prev_modifiers.shift {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x2A), modifiers.shift),
-                );
-            }
-            if modifiers.ctrl != self.prev_modifiers.ctrl {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x1D), modifiers.ctrl),
-                );
-            }
-            if modifiers.alt != self.prev_modifiers.alt {
-                pending.extend(
-                    self.translator
-                        .on_modifier(Scancode::from_u8(false, 0x38), modifiers.alt),
-                );
-            }
-            self.prev_modifiers = modifiers;
+        if keyboard_active && modifiers != self.prev_modifiers {
+            self.sync_modifiers(modifiers, &mut pending);
         }
 
         if !pending.is_empty() {
