@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2] - 2026-12-07
+
+### Fixed
+- Fixed borderless fullscreen mode in both GPU (`eframe`) and CPU GDI (`egui_software_backend`) modes:
+  - Replaced the clipped `egui::Area` fullscreen container in embedded mode with a dedicated full-viewport `CentralPanel` (pausing `render_gallery_shell` while an embedded session is fullscreen so the remote desktop fills 100% of the screen edge-to-edge without interference).
+  - Added a one-frame `OuterPosition` + `InnerSize` re-snap after `Decorations(false)` so Windows finishes stripping `WS_CAPTION`/`WS_THICKFRAME` and cleanly covers the taskbar, plus safe default windowed bounds on exit.
+
 ## [0.11.1] - 2026-12-06
 
 ### Fixed

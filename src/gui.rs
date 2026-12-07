@@ -2015,9 +2015,14 @@ impl RdpClientApp {
             self.launch_session_window(ctx, profile, password);
         }
 
-        // 1. Always render the Main Windows 11 Devices Gallery window
-        self.render_gallery_shell(ctx);
-        self.render_rdp_import_modal(ctx);
+        // 1. Render the Main Windows 11 Devices Gallery window unless an embedded
+        //    software-mode session currently owns the full viewport in borderless fullscreen
+        let embedded_fullscreen =
+            ctx.embed_viewports() && self.sessions.iter().any(|s| s.is_fullscreen());
+        if !embedded_fullscreen {
+            self.render_gallery_shell(ctx);
+            self.render_rdp_import_modal(ctx);
+        }
 
         // 2. Poll and render each active RDP session in its own separate window
         //    (or embedded window when running on the CPU GDI software fallback)

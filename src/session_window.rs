@@ -103,6 +103,7 @@ pub struct ActiveSessionWindow {
     fullscreen_bar_pinned: bool,
     fullscreen_bar_visible: bool,
     pending_fullscreen_apply: bool,
+    pending_bounds_reapply: Option<VirtualDesktopBounds>,
     was_ever_connected: bool,
     reconnect_attempt: u8,
     frame_timestamps: VecDeque<Instant>,
@@ -160,6 +161,7 @@ impl ActiveSessionWindow {
             fullscreen_bar_pinned: false,
             fullscreen_bar_visible: true,
             pending_fullscreen_apply: false,
+            pending_bounds_reapply: None,
             was_ever_connected: false,
             reconnect_attempt: 0,
             frame_timestamps: VecDeque::with_capacity(120),
@@ -181,6 +183,10 @@ impl ActiveSessionWindow {
 
     pub fn focus(&self, root_ctx: &egui::Context) {
         root_ctx.send_viewport_cmd_to(self.viewport_id, ViewportCommand::Focus);
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.is_fullscreen || self.pending_fullscreen_apply
     }
 
     /// Polls background session status events. Returns `true` if the window should remain open.
@@ -258,6 +264,18 @@ impl ActiveSessionWindow {
             if self.pending_fullscreen_apply {
                 self.pending_fullscreen_apply = false;
                 self.set_borderless_fullscreen(ctx, true);
+            } else if let Some(b) = self.pending_bounds_reapply.take() {
+                // Re-apply OuterPosition + InnerSize one frame after Decorations(false)
+                // so Windows finishes removing WS_CAPTION/WS_THICKFRAME and snaps cleanly over the taskbar.
+                let ppp = ctx.pixels_per_point().max(1.0);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                    b.left as f32 / ppp,
+                    b.top as f32 / ppp,
+                )));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                    b.width as f32 / ppp,
+                    b.height as f32 / ppp,
+                )));
             }
 
             if embedded {
@@ -382,6 +400,9 @@ impl ActiveSessionWindow {
                     b.width as f32 / ppp,
                     b.height as f32 / ppp,
                 )));
+                // Schedule a one-frame re-snap after Windows strips the titlebar frame
+                self.pending_bounds_reapply = Some(b);
+                ctx.request_repaint();
 
                 if self.target_monitors.len() > 1 {
                     let _ = self
@@ -401,12 +422,14 @@ impl ActiveSessionWindow {
             self.is_fullscreen = true;
             self.fullscreen_bar_visible = true;
         } else {
+            self.pending_bounds_reapply = None;
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             if let Some((pos, size)) = self.saved_window_rect.take() {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             } else {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1280.0, 760.0)));
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(80.0, 60.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 680.0)));
             }
             self.is_fullscreen = false;
             self.fullscreen_bar_visible = false;
@@ -849,33 +872,24 @@ impl ActiveSessionWindow {
                     i.key_pressed(egui::Key::F11)
                         || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
                 });
-                if toggle_fs_shortcut {
-                    self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
-                }
 
                 self.upload_pending_framebuffer(ctx);
                 self.update_fullscreen_bar_visibility(ctx);
 
-                let mut toggle_fullscreen = false;
+                let mut toggle_fullscreen = toggle_fs_shortcut;
                 let mut should_disconnect = false;
 
                 if self.is_fullscreen {
-                    let screen = ctx.content_rect();
-                    egui::Area::new(egui::Id::new(("embedded_rdp_fs", self.viewport_id)))
-                        .fixed_pos(screen.min)
-                        .order(Order::Foreground)
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(Color32::BLACK))
                         .show(ctx, |ui| {
-                            egui::Frame::NONE.fill(Color32::BLACK).show(ui, |ui| {
-                                ui.set_min_size(screen.size());
-                                ui.set_max_size(screen.size());
-                                self.render_desktop_canvas(
-                                    ctx,
-                                    ui,
-                                    toggle_fs_shortcut,
-                                    &mut toggle_fullscreen,
-                                    &mut should_disconnect,
-                                );
-                            });
+                            self.render_desktop_canvas(
+                                ctx,
+                                ui,
+                                toggle_fs_shortcut,
+                                &mut toggle_fullscreen,
+                                &mut should_disconnect,
+                            );
                         });
                 } else {
                     let mut window_open = true;
