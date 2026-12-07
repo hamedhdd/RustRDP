@@ -54,6 +54,7 @@ impl BandwidthPreset {
                 visual_styles: true,
                 remotefx: true,
                 lossy_compression: true,
+                adaptive_gfx: true,
             },
             Self::BroadbandHigh => ExperienceConfig {
                 desktop_background: false,
@@ -64,6 +65,7 @@ impl BandwidthPreset {
                 visual_styles: true,
                 remotefx: true,
                 lossy_compression: true,
+                adaptive_gfx: true,
             },
             Self::BroadbandLow => ExperienceConfig {
                 desktop_background: false,
@@ -74,6 +76,7 @@ impl BandwidthPreset {
                 visual_styles: false,
                 remotefx: true,
                 lossy_compression: true,
+                adaptive_gfx: true,
             },
             Self::Modem => ExperienceConfig {
                 desktop_background: false,
@@ -84,6 +87,7 @@ impl BandwidthPreset {
                 visual_styles: false,
                 remotefx: true,
                 lossy_compression: true,
+                adaptive_gfx: true,
             },
             Self::Custom => ExperienceConfig::default(),
         }
@@ -158,6 +162,9 @@ pub struct ExperienceConfig {
     /// Allow lossy color subsampling for lower bandwidth and faster updates.
     #[serde(default = "default_true")]
     pub lossy_compression: bool,
+    /// Enable [MS-RDPEGFX] Adaptive Graphics Pipeline (H.264 AVC420 / ClearCodec) for high FPS.
+    #[serde(default = "default_true")]
+    pub adaptive_gfx: bool,
 }
 
 impl Default for ExperienceConfig {

@@ -2,14 +2,17 @@
 
 mod artwork;
 mod audio;
+mod clearcodec;
 mod clipboard;
 mod config;
 mod connector;
 mod drive;
 mod dvc;
+mod egfx;
 mod error;
 mod graphics;
 mod gui;
+mod h264_mf;
 mod input;
 mod monitors;
 mod network;
@@ -113,9 +116,18 @@ fn run() -> Result<()> {
             let telemetry = Arc::new(SessionTelemetry::new(
                 cfg.resources.audio_mode == AudioMode::PlayLocal,
                 cfg.experience.remotefx,
+                cfg.experience.adaptive_gfx,
             ));
-            let connected =
-                connect_rdp(&cfg, None, None, false, Arc::clone(&telemetry)).await?;
+            let connected = connect_rdp(
+                &cfg,
+                None,
+                None,
+                false,
+                Some(Arc::clone(&fb)),
+                None,
+                Arc::clone(&telemetry),
+            )
+            .await?;
             let sink = Box::new(SharedFramebufferSink::new(fb, cfg.screenshot.clone(), None));
             run_active_session(connected, cmd_rx, clip_rx, None, sink, telemetry).await
         });

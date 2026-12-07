@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use ironrdp::cliprdr::backend::CliprdrBackendFactory;
@@ -8,19 +11,23 @@ use ironrdp::cliprdr::Cliprdr;
 use ironrdp::connector::{
     BitmapConfig, ClientConnector, Config, ConnectionResult, Credentials, DesktopSize, ServerName,
 };
+use ironrdp::core::{decode, encode_vec};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::DisplayControlPdu;
 use ironrdp::dvc::DvcMessage;
-use ironrdp::pdu::gcc::KeyboardType;
+use ironrdp::pdu::gcc::{ClientEarlyCapabilityFlags, KeyboardType};
+use ironrdp::pdu::mcs::ConnectInitial;
 use ironrdp::pdu::rdp::capability_sets::{
     client_codecs_capabilities, BitmapCodecs, CaptureFlags, CodecProperty, EntropyBits,
     MajorPlatformType, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer, RfxICap,
     RfxICapFlags,
 };
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::x224::{X224Data, X224};
 use ironrdp::rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, TokioFramed};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{lookup_host, TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tracing::info;
@@ -34,10 +41,142 @@ use crate::audio::{append_audio_diag, AudioPlayer, WinAudioPlaybackDvc, WinAudio
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
 use crate::dvc::{EchoDvc, RdpDvcManager};
+use crate::egfx::RdpGfxDvc;
 use crate::error::{RdpClientError, Result};
 use crate::network::DirectNetworkClient;
+use crate::renderer::SharedFramebuffer;
 use crate::telemetry::{session_log, SessionTelemetry};
 use crate::tls::{fingerprint_matches, upgrade_to_tls, RdpTlsStream};
+
+/// Sets `ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL` (`0x0100`) on an outgoing
+/// X.224-wrapped MCS `ConnectInitial` packet so Windows hosts offer `[MS-RDPEGFX]`.
+pub fn patch_connect_initial_for_egfx(raw: &[u8]) -> Option<Vec<u8>> {
+    // TPKT version 3 header + minimum X.224 / ConnectInitial payload
+    if raw.len() < 16 || raw[0] != 0x03 || raw[1] != 0x00 {
+        return None;
+    }
+    let x224_data = decode::<X224<X224Data<'_>>>(raw).ok()?;
+    let mut connect_initial = decode::<ConnectInitial>(&x224_data.0.data).ok()?;
+    let flags = connect_initial
+        .conference_create_request
+        .gcc_blocks
+        .core
+        .optional_data
+        .early_capability_flags
+        .get_or_insert_with(ClientEarlyCapabilityFlags::empty);
+    *flags |= ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL;
+    let inner = encode_vec(&connect_initial).ok()?;
+    let wrapped = X224(X224Data {
+        data: Cow::Owned(inner),
+    });
+    encode_vec(&wrapped).ok()
+}
+
+/// Transparent handshake-only wrapper that sets `SUPPORT_DYN_VC_GFX_PROTOCOL` on the single
+/// outgoing `MCS ConnectInitial` PDU during `connect_finalize` and unwraps right after.
+struct GfxHandshakeStream<S> {
+    inner: S,
+    enabled: bool,
+    patched: bool,
+    active_patched: Option<(Vec<u8>, usize)>,
+}
+
+impl<S> GfxHandshakeStream<S> {
+    fn new(inner: S, enabled: bool) -> Self {
+        Self {
+            inner,
+            enabled,
+            patched: false,
+            active_patched: None,
+        }
+    }
+
+    fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GfxHandshakeStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GfxHandshakeStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if !this.enabled || (this.patched && this.active_patched.is_none()) {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        if !this.patched {
+            if let Some(patched_bytes) = patch_connect_initial_for_egfx(buf) {
+                this.patched = true;
+                session_log("Patched MCS ConnectInitial with SUPPORT_DYN_VC_GFX_PROTOCOL");
+                this.active_patched = Some((patched_bytes, 0));
+            }
+        }
+
+        if let Some((patched_bytes, written)) = this.active_patched.take() {
+            if patched_bytes.len() == buf.len() {
+                // Fast equal-length partial write tracking in lockstep with caller slice
+                let remaining = &patched_bytes[written..];
+                match Pin::new(&mut this.inner).poll_write(cx, remaining) {
+                    Poll::Ready(Ok(n)) => {
+                        let new_written = written + n;
+                        if new_written < patched_bytes.len() {
+                            this.active_patched = Some((patched_bytes, new_written));
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        this.active_patched = Some((patched_bytes, written));
+                        return Poll::Pending;
+                    }
+                }
+            } else {
+                // Flush full replacement before acknowledging caller buffer length
+                let mut cur = written;
+                while cur < patched_bytes.len() {
+                    match Pin::new(&mut this.inner).poll_write(cx, &patched_bytes[cur..]) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "failed to write patched ConnectInitial",
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => cur += n,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {
+                            this.active_patched = Some((patched_bytes, cur));
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                return Poll::Ready(Ok(buf.len()));
+            }
+        }
+
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Connected RDP session transport and negotiated connection metadata.
 pub struct ConnectedSession {
@@ -183,6 +322,8 @@ pub async fn connect_rdp(
     clipboard_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     trusted_fingerprint: Option<&str>,
     verify_cert: bool,
+    framebuffer: Option<Arc<SharedFramebuffer>>,
+    notify_redraw: Option<Arc<dyn Fn() + Send + Sync>>,
     telemetry: Arc<SessionTelemetry>,
 ) -> Result<ConnectedSession> {
     let addr = cfg.socket_addr();
@@ -268,6 +409,16 @@ pub async fn connect_rdp(
             .with_dynamic_channel(WinAudioPlaybackDvc::with_player(player))
             .with_channel_alias("AUDIO_PLAYBACK_LOSSY_DVC", WinAudioPlaybackDvc::CHANNEL_NAME);
     }
+    if cfg.experience.adaptive_gfx {
+        if let Some(fb) = framebuffer {
+            dvc = dvc.with_dynamic_channel(RdpGfxDvc::new(
+                fb,
+                notify_redraw,
+                Arc::clone(&telemetry),
+            ));
+            info!("enabled MS-RDPEGFX adaptive H.264/ClearCodec graphics pipeline DVC");
+        }
+    }
     connector = connector.with_static_channel(dvc);
 
     // Phase 1: X.224 Connection Request / Confirm
@@ -298,7 +449,8 @@ pub async fn connect_rdp(
         }
     }
 
-    let mut tls_framed = TokioFramed::new_with_leftover(tls_result.stream, leftover);
+    let gfx_stream = GfxHandshakeStream::new(tls_result.stream, cfg.experience.adaptive_gfx);
+    let mut tls_framed = TokioFramed::new_with_leftover(gfx_stream, leftover);
 
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
 
@@ -318,6 +470,9 @@ pub async fn connect_rdp(
     )
     .await
     .map_err(|_| RdpClientError::Timeout("sign-in / CredSSP authentication".to_owned()))??;
+
+    let (unwrapped_gfx, session_leftover) = tls_framed.into_inner();
+    let tls_framed = TokioFramed::new_with_leftover(unwrapped_gfx.into_inner(), session_leftover);
 
     let joined_channels: Vec<String> = connection_result
         .static_channels
@@ -415,5 +570,92 @@ mod tests {
         assert!(built
             .performance_flags
             .contains(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION));
+    }
+
+    #[test]
+    fn patches_connect_initial_with_support_dyn_vc_gfx_protocol() {
+        use ironrdp::pdu::gcc::{
+            ClientCoreData, ClientCoreOptionalData, ClientGccBlocks, ClientSecurityData,
+            ColorDepth, ConnectionType, EncryptionMethod, HighColorDepth, RdpVersion,
+            SecureAccessSequence, SupportedColorDepths,
+        };
+        use ironrdp::pdu::mcs::DomainParameters;
+
+        let connect_initial = ConnectInitial {
+            conference_create_request: ironrdp::pdu::gcc::ConferenceCreateRequest {
+                gcc_blocks: ClientGccBlocks {
+                    core: ClientCoreData {
+                        version: RdpVersion::V5_PLUS,
+                        desktop_width: 1920,
+                        desktop_height: 1080,
+                        color_depth: ColorDepth::Bpp24,
+                        sec_access_sequence: SecureAccessSequence::Del,
+                        keyboard_layout: 0x0409,
+                        client_build: 19045,
+                        client_name: "RustRDP".to_owned(),
+                        keyboard_type: KeyboardType::IbmEnhanced,
+                        keyboard_subtype: 0,
+                        keyboard_functional_keys_count: 12,
+                        ime_file_name: String::new(),
+                        optional_data: ClientCoreOptionalData {
+                            post_beta2_color_depth: Some(ColorDepth::Bpp24),
+                            client_product_id: Some(1),
+                            serial_number: Some(0),
+                            high_color_depth: Some(HighColorDepth::Bpp24),
+                            supported_color_depths: Some(SupportedColorDepths::BPP32),
+                            early_capability_flags: Some(
+                                ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE
+                                    | ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION,
+                            ),
+                            dig_product_id: Some(String::new()),
+                            connection_type: Some(ConnectionType::Lan),
+                            server_selected_protocol: None,
+                            desktop_physical_width: None,
+                            desktop_physical_height: None,
+                            desktop_orientation: None,
+                            desktop_scale_factor: None,
+                            device_scale_factor: None,
+                        },
+                    },
+                    security: ClientSecurityData {
+                        encryption_methods: EncryptionMethod::BIT_128,
+                        ext_encryption_methods: 0,
+                    },
+                    network: None,
+                    cluster: None,
+                    monitor: None,
+                    message_channel: None,
+                    multi_transport_channel: None,
+                    monitor_extended: None,
+                },
+            },
+            calling_domain_selector: vec![1],
+            called_domain_selector: vec![1],
+            upward_flag: true,
+            target_parameters: DomainParameters::target(),
+            min_parameters: DomainParameters::min(),
+            max_parameters: DomainParameters::max(),
+        };
+
+        let inner = encode_vec(&connect_initial).expect("encode connect initial");
+        let raw = encode_vec(&X224(X224Data {
+            data: Cow::Owned(inner),
+        }))
+        .expect("encode x224 wrapper");
+        let patched = patch_connect_initial_for_egfx(&raw).expect("patch connect initial");
+        assert_eq!(patched.len(), raw.len());
+
+        let x224_out = decode::<X224<X224Data<'_>>>(&patched).expect("decode x224 wrapper");
+        let decoded = decode::<ConnectInitial>(&x224_out.0.data).expect("decode patched");
+        let flags = decoded
+            .conference_create_request
+            .gcc_blocks
+            .core
+            .optional_data
+            .early_capability_flags
+            .expect("early capability flags present");
+        assert!(flags.contains(ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL));
+        assert!(flags.contains(ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION));
+        assert!(flags.contains(ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE));
     }
 }

@@ -323,6 +323,7 @@ impl RdpClientApp {
         let initial_telemetry = Arc::new(SessionTelemetry::new(
             cfg.resources.audio_mode == AudioMode::PlayLocal,
             cfg.experience.remotefx,
+            cfg.experience.adaptive_gfx,
         ));
 
         let mut session_window = ActiveSessionWindow::new(
@@ -382,6 +383,7 @@ impl RdpClientApp {
         let telemetry = Arc::new(SessionTelemetry::new(
             cfg.resources.audio_mode == AudioMode::PlayLocal,
             cfg.experience.remotefx,
+            cfg.experience.adaptive_gfx,
         ));
         session_window.attach_reconnection(
             cmd_tx,
@@ -418,11 +420,20 @@ impl RdpClientApp {
                 let inner_event_ctx = event_ctx.clone();
                 let local = tokio::task::LocalSet::new();
                 let result = local.block_on(&rt, async move {
+                    let notify_redraw: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        if repaint_ctx.embed_viewports() {
+                            repaint_ctx.request_repaint();
+                        } else {
+                            repaint_ctx.request_repaint_of(child_viewport_id);
+                        }
+                    });
                     let connected = connect_rdp(
                         &cfg,
                         clipboard_factory,
                         trusted_fingerprint.as_deref(),
                         true,
+                        Some(Arc::clone(&framebuffer)),
+                        Some(Arc::clone(&notify_redraw)),
                         Arc::clone(&telemetry),
                     )
                     .await?;
@@ -432,13 +443,6 @@ impl RdpClientApp {
                     inner_event_ctx.request_repaint_of(child_viewport_id);
                     inner_event_ctx.request_repaint_of(egui::ViewportId::ROOT);
 
-                    let notify_redraw: Box<dyn Fn() + Send> = Box::new(move || {
-                        if repaint_ctx.embed_viewports() {
-                            repaint_ctx.request_repaint();
-                        } else {
-                            repaint_ctx.request_repaint_of(child_viewport_id);
-                        }
-                    });
                     let sink = Box::new(SharedFramebufferSink::new(
                         framebuffer,
                         cfg.screenshot.clone(),
@@ -1789,14 +1793,24 @@ impl RdpClientApp {
                                 .color(TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut editor.profile.experience.remotefx,
-                            "RemoteFX / QOI tile compression (recommended for smoother motion)",
-                        );
-                        ui.checkbox(
-                            &mut editor.profile.experience.lossy_compression,
-                            "Allow color subsampling for lower bandwidth",
-                        );
+                        changed |= ui
+                            .checkbox(
+                                &mut editor.profile.experience.adaptive_gfx,
+                                "Adaptive Graphics Pipeline (H.264 / RDPGFX — dynamic bitrate & high FPS)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut editor.profile.experience.remotefx,
+                                "RemoteFX / QOI tile compression (recommended for smoother motion)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut editor.profile.experience.lossy_compression,
+                                "Allow color subsampling for lower bandwidth",
+                            )
+                            .changed();
                         if editor.profile.color_depth == ColorDepth::HighColor16
                             && editor.profile.experience.remotefx
                         {

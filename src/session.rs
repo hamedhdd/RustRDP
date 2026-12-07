@@ -240,12 +240,15 @@ impl PerfStats {
         if elapsed < Duration::from_secs(5) {
             return;
         }
-        if self.frames_flushed > 0 {
+        let (egfx_frames, egfx_us) = telemetry.take_egfx_perf_delta();
+        let total_frames = u64::from(self.frames_flushed) + egfx_frames;
+        if total_frames > 0 {
             let secs = elapsed.as_secs_f64().max(0.001);
-            let fps = f64::from(self.frames_flushed) / secs;
+            let fps = (total_frames as f64) / secs;
             let kbps = (self.rx_bytes as f64 / 1024.0) / secs;
-            let avg_ms =
-                (self.decode_time.as_secs_f64() * 1000.0) / f64::from(self.frames_flushed);
+            let total_decode_ms =
+                (self.decode_time.as_secs_f64() * 1000.0) + (egfx_us as f64 / 1000.0);
+            let avg_ms = total_decode_ms / (total_frames as f64);
             session_log(&format!(
                 "Perf (5s): {fps:.1} fps, {} pdus, {kbps:.0} KB/s, avg_decode={avg_ms:.1}ms, codec={}",
                 self.pdus_processed,
@@ -532,7 +535,11 @@ pub async fn run_active_session(
                     }
 
                     processed += 1;
-                    if frame_end_observed || processed >= MAX_DRAIN_PDUS_PER_WAKE {
+                    // Flush DVC acks (EGFX FrameAcknowledge, ECHO, RDPSND WaveConfirm) immediately
+                    if frame_end_observed
+                        || processed >= MAX_DRAIN_PDUS_PER_WAKE
+                        || (!is_fastpath && !pending_writes.is_empty())
+                    {
                         break;
                     }
 

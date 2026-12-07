@@ -1,6 +1,6 @@
 [package]
 name = "rust-rdp-client"
-version = "0.16.1"
+version = "0.17.0"
 edition = "2024"
 description = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 license = "MIT OR Apache-2.0"
@@ -32,6 +32,12 @@ winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "gles"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]

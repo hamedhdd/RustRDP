@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn negotiates_caps_v2_when_server_offers_v3_or_v2() {
-        let telemetry = Arc::new(SessionTelemetry::new(true, true));
+        let telemetry = Arc::new(SessionTelemetry::new(true, true, true));
         let mut mgr = RdpDvcManager::new(telemetry);
 
         // DYNVC_CAPS_VERSION3: [0x50, 0x00, 0x03, 0x00, ... 8 bytes priority charges]
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn routes_audio_and_echoes_and_guards_lossy_alias() {
-        let telemetry = Arc::new(SessionTelemetry::new(true, true));
+        let telemetry = Arc::new(SessionTelemetry::new(true, true, true));
         let received = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(Mutex::new(false));
         let mut mgr = RdpDvcManager::new(Arc::clone(&telemetry))

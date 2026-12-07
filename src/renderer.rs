@@ -422,14 +422,14 @@ pub struct SharedFramebufferSink {
     fb: Arc<SharedFramebuffer>,
     screenshot_path: Option<PathBuf>,
     screenshot_saved: bool,
-    notify_redraw: Option<Box<dyn Fn() + Send>>,
+    notify_redraw: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SharedFramebufferSink {
     pub fn new(
         fb: Arc<SharedFramebuffer>,
         screenshot_path: Option<PathBuf>,
-        notify_redraw: Option<Box<dyn Fn() + Send>>,
+        notify_redraw: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         Self {
             fb,

@@ -159,7 +159,9 @@ impl ActiveSessionWindow {
         telemetry: Arc<SessionTelemetry>,
     ) -> Self {
         let viewport_id = ViewportId::from_hash_of(("rdp_session_window", session_seq));
-        let codec_label = if session_config.experience.remotefx {
+        let codec_label = if session_config.experience.adaptive_gfx {
+            "EGFX H.264".to_owned()
+        } else if session_config.experience.remotefx {
             "RemoteFX".to_owned()
         } else {
             "Bitmap".to_owned()

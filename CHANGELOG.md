@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-07
+
+### Added
+- **`[MS-RDPEGFX]` Adaptive Graphics Pipeline (`src/egfx.rs`, `src/h264_mf.rs`, `src/clearcodec.rs`, `src/connector.rs`)**:
+  - Added `RdpGfxDvc` (`"Microsoft::Windows::RDS::Graphics"`) advertising `RDPGFX_CAPVERSION_81` (`AVC420_ENABLED | SMALL_CACHE | THINCLIENT`) and `RDPGFX_CAPVERSION_8`, handling ZGFX decompression, surface/cache lifecycle, `SOLIDFILL`, `SURFACETOSURFACE`, `UNCOMPRESSED`, `PLANAR`, `CAVIDEO` (RFX), `CLEARCODEC`, and H.264 `AVC420`, with immediate `RDPGFX_FRAME_ACKNOWLEDGE_PDU` flow control so Windows hosts dynamically adjust H.264 quantization and bitrate to sustain steady high frame rates over constrained links.
+  - Added `MfH264Decoder` (`src/h264_mf.rs`) wrapping Windows Media Foundation `CLSID_CMSH264DecoderMFT` with `CODECAPI_AVLowLatencyMode = VT_UI4(1)` and dynamic `MF_E_TRANSFORM_STREAM_CHANGE` handling + bounds-clamped NV12-to-RGBA32 conversion.
+  - Added pure-Rust `ClearCodecContext` (`src/clearcodec.rs`) supporting glyph cache storage/hits, residual RLE segments, V-bar / short V-bar band caches, and Raw/RLEX/NSCodec subcodecs for sharp text and UI elements.
+  - Added handshake-only `GfxHandshakeStream` (`src/connector.rs`) setting `ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL` (`0x0100`) on outgoing MCS `ConnectInitial` (with zero post-handshake overhead) and exposed an **Adaptive Graphics Pipeline (H.264 / RDPGFX)** toggle in `ExperienceConfig` (`src/config.rs`, `src/gui.rs`).
+- **Dynamic Bandwidth Audio (`src/audio.rs`)**:
+  - Added pure-Rust **IMA/DVI ADPCM (`0x0011`)** and **Microsoft ADPCM (`0x0002`)** decoders alongside uncompressed PCM/IEEE Float (`4x–8x` audio bandwidth savings over ~1.4 Mbps raw PCM), switched `SNDC_QUALITYMODE` to **`DYNAMIC_QUALITY_MODE` (`0x0000`)**, logged offered audio format tags once per session, and dynamically updated audio codec telemetry when the server switches formats mid-session.
+- **EGFX Telemetry & Immediate DVC Ack Flushing (`src/telemetry.rs`, `src/session.rs`)**:
+  - Tracked EGFX frames and decode latency inside `SessionTelemetry` so `Perf (5s)` reports live EGFX FPS/decode ms in `session.log`, and flushed non-FastPath DVC replies (`FRAMEACKNOWLEDGE`, `ECHO`, `SNDC_WAVECONFIRM`) immediately without waiting for buffered batches.
+
+### Fixed
+- **Media Foundation COM Teardown Order (`src/h264_mf.rs`)**:
+  - Stored `IMFTransform` inside `ManuallyDrop` and explicitly released the COM interface prior to calling `MFShutdown()` and `CoUninitialize()` in `Drop`, preventing access violations during decoder cleanup.
+
 ## [0.16.1] - 2026-12-07
 
 ### Added

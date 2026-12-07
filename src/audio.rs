@@ -28,11 +28,37 @@ const SNDC_QUALITYMODE: u8 = 0x0C;
 const SNDC_WAVE2: u8 = 0x0D;
 
 const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+const WAVE_FORMAT_ADPCM_TAG: u16 = 0x0002;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+const WAVE_FORMAT_DVI_ADPCM_TAG: u16 = 0x0011;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const TSSNDCAPS_ALIVE: u32 = 0x0000_0001;
 const TSSNDCAPS_VOLUME: u32 = 0x0000_0002;
-const HIGH_QUALITY_MODE: u16 = 0x0002;
+const DYNAMIC_QUALITY_MODE: u16 = 0x0000;
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const MS_ADPCM_ADAPTATION_TABLE: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+];
+
+const MS_ADPCM_DEFAULT_COEFFS: [(i32, i32); 7] = [
+    (256, 0),
+    (512, -256),
+    (0, 0),
+    (192, 64),
+    (240, 0),
+    (460, -208),
+    (392, -232),
+];
 
 /// Little-endian Windows GUID bytes for `KSDATAFORMAT_SUBTYPE_PCM`
 /// (`00000001-0000-0010-8000-00aa00389b71`).
@@ -87,6 +113,24 @@ impl PcmAudioFormat {
         }
     }
 
+    fn is_ima_adpcm(&self) -> bool {
+        self.format_tag == WAVE_FORMAT_DVI_ADPCM_TAG
+            && self.bits_per_sample == 4
+            && (1..=2).contains(&self.n_channels)
+            && self.n_block_align >= self.n_channels * 4
+            && (8_000..=96_000).contains(&self.n_samples_per_sec)
+            && self.n_avg_bytes_per_sec > 0
+    }
+
+    fn is_ms_adpcm(&self) -> bool {
+        self.format_tag == WAVE_FORMAT_ADPCM_TAG
+            && self.bits_per_sample == 4
+            && (1..=2).contains(&self.n_channels)
+            && self.n_block_align >= self.n_channels * 7
+            && (8_000..=96_000).contains(&self.n_samples_per_sec)
+            && self.n_avg_bytes_per_sec > 0
+    }
+
     fn is_supported_pcm(&self) -> bool {
         let is_pcm_tag = match self.format_tag {
             WAVE_FORMAT_PCM_TAG => true,
@@ -108,6 +152,191 @@ impl PcmAudioFormat {
             && self.n_block_align > 0
             && self.n_avg_bytes_per_sec > 0
     }
+
+    fn is_supported_audio(&self) -> bool {
+        self.is_ima_adpcm() || self.is_ms_adpcm() || self.is_supported_pcm()
+    }
+
+    fn codec_label(&self) -> &'static str {
+        if self.is_ima_adpcm() {
+            "IMA-ADPCM"
+        } else if self.is_ms_adpcm() {
+            "MS-ADPCM"
+        } else if self.is_ieee_float() {
+            "Float32"
+        } else {
+            "PCM"
+        }
+    }
+}
+
+#[inline]
+fn decode_ima_nibble(predictor: &mut i32, step_index: &mut i32, nibble: u8) -> i16 {
+    let step = IMA_STEP_TABLE[(*step_index).clamp(0, 88) as usize];
+    let mut diff = step >> 3;
+    if (nibble & 1) != 0 {
+        diff += step >> 2;
+    }
+    if (nibble & 2) != 0 {
+        diff += step >> 1;
+    }
+    if (nibble & 4) != 0 {
+        diff += step;
+    }
+    if (nibble & 8) != 0 {
+        *predictor -= diff;
+    } else {
+        *predictor += diff;
+    }
+    *predictor = (*predictor).clamp(-32_768, 32_767);
+    *step_index = (*step_index + IMA_INDEX_TABLE[usize::from(nibble & 0x0F)]).clamp(0, 88);
+    *predictor as i16
+}
+
+/// Decodes Microsoft/IMA DVI 4-bit ADPCM blocks (`wFormatTag = 0x0011`) into signed 16-bit LE PCM.
+pub fn decode_ima_adpcm_to_i16_pcm(src: &[u8], channels: u16, block_align: u16) -> Vec<u8> {
+    let ch = usize::from(channels);
+    let blk_align = usize::from(block_align);
+    if !(1..=2).contains(&ch) || blk_align < ch * 4 || src.is_empty() {
+        return Vec::new();
+    }
+
+    let approx_samples = (src.len() / ch) * 2;
+    let mut out = Vec::with_capacity(approx_samples * 2);
+
+    for block in src.chunks(blk_align) {
+        let header_bytes = ch * 4;
+        if block.len() < header_bytes {
+            break;
+        }
+        let mut pred = [0i32; 2];
+        let mut idx = [0i32; 2];
+        for c in 0..ch {
+            let off = c * 4;
+            pred[c] = i32::from(i16::from_le_bytes([block[off], block[off + 1]]));
+            idx[c] = i32::from(block[off + 2].min(88));
+            out.extend_from_slice(&(pred[c] as i16).to_le_bytes());
+        }
+
+        let payload = &block[header_bytes..];
+        if ch == 1 {
+            for &b in payload {
+                let s0 = decode_ima_nibble(&mut pred[0], &mut idx[0], b & 0x0F);
+                let s1 = decode_ima_nibble(&mut pred[0], &mut idx[0], (b >> 4) & 0x0F);
+                out.extend_from_slice(&s0.to_le_bytes());
+                out.extend_from_slice(&s1.to_le_bytes());
+            }
+        } else {
+            for pair in payload.chunks_exact(8) {
+                let mut left = [0i16; 8];
+                let mut right = [0i16; 8];
+                for i in 0..4 {
+                    let lb = pair[i];
+                    left[i * 2] = decode_ima_nibble(&mut pred[0], &mut idx[0], lb & 0x0F);
+                    left[i * 2 + 1] = decode_ima_nibble(&mut pred[0], &mut idx[0], (lb >> 4) & 0x0F);
+
+                    let rb = pair[4 + i];
+                    right[i * 2] = decode_ima_nibble(&mut pred[1], &mut idx[1], rb & 0x0F);
+                    right[i * 2 + 1] = decode_ima_nibble(&mut pred[1], &mut idx[1], (rb >> 4) & 0x0F);
+                }
+                for i in 0..8 {
+                    out.extend_from_slice(&left[i].to_le_bytes());
+                    out.extend_from_slice(&right[i].to_le_bytes());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_ms_adpcm_coeffs(extra_data: &[u8]) -> Vec<(i32, i32)> {
+    if extra_data.len() >= 4 {
+        let num_coef = usize::from(u16::from_le_bytes([extra_data[2], extra_data[3]]));
+        if num_coef > 0 && extra_data.len() >= 4 + num_coef * 4 {
+            let mut coeffs = Vec::with_capacity(num_coef);
+            for i in 0..num_coef {
+                let off = 4 + i * 4;
+                let c1 = i32::from(i16::from_le_bytes([extra_data[off], extra_data[off + 1]]));
+                let c2 = i32::from(i16::from_le_bytes([
+                    extra_data[off + 2],
+                    extra_data[off + 3],
+                ]));
+                coeffs.push((c1, c2));
+            }
+            return coeffs;
+        }
+    }
+    MS_ADPCM_DEFAULT_COEFFS.to_vec()
+}
+
+/// Decodes Microsoft 4-bit ADPCM blocks (`wFormatTag = 0x0002`) into signed 16-bit LE PCM.
+pub fn decode_ms_adpcm_to_i16_pcm(
+    src: &[u8],
+    channels: u16,
+    block_align: u16,
+    extra_data: &[u8],
+) -> Vec<u8> {
+    let ch = usize::from(channels);
+    let blk_align = usize::from(block_align);
+    if !(1..=2).contains(&ch) || blk_align < ch * 7 || src.is_empty() {
+        return Vec::new();
+    }
+
+    let coeffs = parse_ms_adpcm_coeffs(extra_data);
+    let approx_samples = (src.len() / ch) * 2;
+    let mut out = Vec::with_capacity(approx_samples * 2);
+
+    for block in src.chunks(blk_align) {
+        let header_bytes = ch * 7;
+        if block.len() < header_bytes {
+            break;
+        }
+
+        let mut coef = [(256i32, 0i32); 2];
+        let mut delta = [0i32; 2];
+        let mut samp1 = [0i32; 2];
+        let mut samp2 = [0i32; 2];
+
+        for c in 0..ch {
+            let pred_idx = usize::from(block[c]);
+            coef[c] = coeffs.get(pred_idx).copied().unwrap_or(coeffs[0]);
+            let d_off = ch + c * 2;
+            let s1_off = ch * 3 + c * 2;
+            let s2_off = ch * 5 + c * 2;
+            delta[c] = i32::from(i16::from_le_bytes([block[d_off], block[d_off + 1]]));
+            samp1[c] = i32::from(i16::from_le_bytes([block[s1_off], block[s1_off + 1]]));
+            samp2[c] = i32::from(i16::from_le_bytes([block[s2_off], block[s2_off + 1]]));
+        }
+
+        for c in 0..ch {
+            out.extend_from_slice(&(samp2[c] as i16).to_le_bytes());
+        }
+        for c in 0..ch {
+            out.extend_from_slice(&(samp1[c] as i16).to_le_bytes());
+        }
+
+        let mut nibble_ch = 0usize;
+        for &b in &block[header_bytes..] {
+            for nibble in [(b >> 4) & 0x0F, b & 0x0F] {
+                let c = nibble_ch;
+                nibble_ch = (nibble_ch + 1) % ch;
+                let signed_err = if nibble >= 8 {
+                    i32::from(nibble) - 16
+                } else {
+                    i32::from(nibble)
+                };
+                let predictor = ((samp1[c] * coef[c].0) + (samp2[c] * coef[c].1)) >> 8;
+                let next_sample = (predictor + signed_err * delta[c]).clamp(-32_768, 32_767);
+                samp2[c] = samp1[c];
+                samp1[c] = next_sample;
+                delta[c] = ((delta[c] * MS_ADPCM_ADAPTATION_TABLE[usize::from(nibble)]) >> 8).max(16);
+                out.extend_from_slice(&(next_sample as i16).to_le_bytes());
+            }
+        }
+    }
+
+    out
 }
 
 /// Converts little-endian 32-bit IEEE float audio samples to signed 16-bit PCM bytes.
@@ -127,32 +356,34 @@ pub fn convert_ieee_f32_to_i16_pcm(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Filters server-advertised `AUDIO_FORMAT` entries down to uncompressed PCM
-/// formats natively playable by Win32 `waveOut`, sorted deterministically with
-/// plain `WAVE_FORMAT_PCM` 16-bit stereo (`48 kHz` / `44.1 kHz`) first so format
-/// indices remain predictable across sessions.
+/// Filters server-advertised `AUDIO_FORMAT` entries down to compressed ADPCM + uncompressed PCM
+/// formats playable by `AudioPlayer` and Win32 `waveOut`, sorted deterministically with
+/// low-bitrate IMA/MS-ADPCM prioritized alongside 16-bit PCM fallback so `DYNAMIC_QUALITY_MODE`
+/// adapts audio bitrate to network bandwidth.
 pub fn select_supported_pcm_formats(server_formats: &[PcmAudioFormat]) -> Vec<PcmAudioFormat> {
-    let mut pcm: Vec<PcmAudioFormat> = Vec::new();
+    let mut supported: Vec<PcmAudioFormat> = Vec::new();
     for af in server_formats {
-        if !af.is_supported_pcm() {
+        if !af.is_supported_audio() {
             continue;
         }
-        if !pcm.contains(af) {
-            pcm.push(af.clone());
+        if !supported.contains(af) {
+            supported.push(af.clone());
         }
     }
 
-    pcm.sort_by(|a, b| {
+    supported.sort_by(|a, b| {
         pcm_preference_score(b)
             .cmp(&pcm_preference_score(a))
             .then_with(|| b.n_samples_per_sec.cmp(&a.n_samples_per_sec))
             .then_with(|| b.n_channels.cmp(&a.n_channels))
     });
-    pcm
+    supported
 }
 
 fn pcm_preference_score(af: &PcmAudioFormat) -> u32 {
     let tag_score = match af.format_tag {
+        WAVE_FORMAT_DVI_ADPCM_TAG => 1400,
+        WAVE_FORMAT_ADPCM_TAG => 1300,
         WAVE_FORMAT_PCM_TAG => 1000,
         WAVE_FORMAT_EXTENSIBLE_TAG if !af.is_ieee_float() => 600,
         WAVE_FORMAT_IEEE_FLOAT_TAG => 400,
@@ -160,6 +391,7 @@ fn pcm_preference_score(af: &PcmAudioFormat) -> u32 {
     };
     let bit_score = match af.bits_per_sample {
         16 => 400,
+        4 => 400,
         24 => 300,
         32 => 200,
         _ => 100,
@@ -291,21 +523,41 @@ impl AudioPlayer {
         if pcm.is_empty() {
             return;
         }
-        let (play_format, play_pcm) = if format.is_ieee_float() {
-            let block_align = format.n_channels * 2;
-            let converted_fmt = PcmAudioFormat {
+        let converted_i16_format = |fmt: &PcmAudioFormat| {
+            let block_align = fmt.n_channels * 2;
+            PcmAudioFormat {
                 format_tag: WAVE_FORMAT_PCM_TAG,
-                n_channels: format.n_channels,
-                n_samples_per_sec: format.n_samples_per_sec,
-                n_avg_bytes_per_sec: format.n_samples_per_sec * u32::from(block_align),
+                n_channels: fmt.n_channels,
+                n_samples_per_sec: fmt.n_samples_per_sec,
+                n_avg_bytes_per_sec: fmt.n_samples_per_sec * u32::from(block_align),
                 n_block_align: block_align,
                 bits_per_sample: 16,
                 extra_data: Vec::new(),
-            };
-            (converted_fmt, convert_ieee_f32_to_i16_pcm(&pcm))
+            }
+        };
+        let (play_format, play_pcm) = if format.is_ima_adpcm() {
+            let decoded =
+                decode_ima_adpcm_to_i16_pcm(&pcm, format.n_channels, format.n_block_align);
+            (converted_i16_format(&format), decoded)
+        } else if format.is_ms_adpcm() {
+            let decoded = decode_ms_adpcm_to_i16_pcm(
+                &pcm,
+                format.n_channels,
+                format.n_block_align,
+                &format.extra_data,
+            );
+            (converted_i16_format(&format), decoded)
+        } else if format.is_ieee_float() {
+            (
+                converted_i16_format(&format),
+                convert_ieee_f32_to_i16_pcm(&pcm),
+            )
         } else {
             (format, pcm)
         };
+        if play_pcm.is_empty() {
+            return;
+        }
         if let Some(ref telemetry) = self.telemetry {
             let count = telemetry.record_wave_packet();
             if count == 1 || count.is_multiple_of(500) {
@@ -605,6 +857,7 @@ pub struct RdpsndEngine {
     negotiated_formats: Vec<PcmAudioFormat>,
     pending_wave: Option<PendingWaveInfo>,
     logged_first_wave: bool,
+    last_active_format_no: Option<u16>,
 }
 
 impl RdpsndEngine {
@@ -615,7 +868,28 @@ impl RdpsndEngine {
             negotiated_formats: Vec::new(),
             pending_wave: None,
             logged_first_wave: false,
+            last_active_format_no: None,
         }
+    }
+
+    fn short_transport_label(&self) -> &'static str {
+        if self.transport_name.starts_with("DVC:") {
+            "DVC"
+        } else {
+            "SVC"
+        }
+    }
+
+    fn update_active_codec_telemetry(&mut self, format_no: u16, fmt: &PcmAudioFormat) {
+        if self.last_active_format_no == Some(format_no) {
+            return;
+        }
+        self.last_active_format_no = Some(format_no);
+        let short_transport = self.short_transport_label();
+        let khz = fmt.n_samples_per_sec / 1000;
+        let codec = fmt.codec_label();
+        self.player
+            .set_telemetry_status(format!("Active · {short_transport} {codec} {khz} kHz"));
     }
 
     fn format_at(&self, format_no: u16) -> Option<&PcmAudioFormat> {
@@ -648,6 +922,7 @@ impl RdpsndEngine {
                 ));
             }
             if let Some(fmt) = self.format_at(info.format_no).cloned() {
+                self.update_active_codec_telemetry(info.format_no, &fmt);
                 self.player.play(fmt, pcm);
             }
             return vec![encode_wave_confirm(info.timestamp, info.block_no)];
@@ -741,17 +1016,32 @@ impl RdpsndEngine {
         }
 
         self.negotiated_formats = select_supported_pcm_formats(&parsed);
+        self.last_active_format_no = None;
         let client_version = server_version.clamp(2, 8);
 
+        let offered_summary: Vec<String> = parsed
+            .iter()
+            .take(24)
+            .map(|af| {
+                format!(
+                    "0x{:04X}/{}Hz/{}ch/{}b",
+                    af.format_tag, af.n_samples_per_sec, af.n_channels, af.bits_per_sample
+                )
+            })
+            .collect();
+        self.player.log_milestone(&format!(
+            "[{}] offered tags ({}): [{}]",
+            self.transport_name,
+            parsed.len(),
+            offered_summary.join(", ")
+        ));
+
         if let Some(primary) = self.negotiated_formats.first() {
-            let short_transport = if self.transport_name.starts_with("DVC:") {
-                "DVC"
-            } else {
-                "SVC"
-            };
+            let short_transport = self.short_transport_label();
             let khz = primary.n_samples_per_sec / 1000;
+            let codec = primary.codec_label();
             self.player.set_telemetry_status(format!(
-                "Active · {short_transport} {khz} kHz"
+                "Active · {short_transport} {codec} {khz} kHz"
             ));
             info!(
                 transport = self.transport_name,
@@ -759,13 +1049,14 @@ impl RdpsndEngine {
                 client_version,
                 offered = parsed.len(),
                 selected = self.negotiated_formats.len(),
+                primary_codec = codec,
                 rate = primary.n_samples_per_sec,
                 channels = primary.n_channels,
                 bits = primary.bits_per_sample,
-                "Negotiated RDPSND PCM audio formats"
+                "Negotiated dynamic RDPSND audio formats"
             );
             self.player.log_milestone(&format!(
-                "[{}] formats OK: server_v={server_version} client_v={client_version} offered={} selected={} primary={}Hz/{}ch/{}bit",
+                "[{}] formats OK: server_v={server_version} client_v={client_version} offered={} selected={} primary={codec} {}Hz/{}ch/{}bit",
                 self.transport_name,
                 parsed.len(),
                 self.negotiated_formats.len(),
@@ -775,11 +1066,11 @@ impl RdpsndEngine {
             ));
         } else {
             self.player
-                .set_telemetry_status("No compatible PCM format");
+                .set_telemetry_status("No compatible audio format");
             warn!(
                 transport = self.transport_name,
                 server_formats = parsed.len(),
-                "Server offered no supported uncompressed PCM audio formats"
+                "Server offered no supported audio formats"
             );
             self.player.log_milestone(&format!(
                 "[{}] formats WARNING: offered={} selected=0",
@@ -791,7 +1082,7 @@ impl RdpsndEngine {
         let formats_pdu = encode_client_formats(client_version, &self.negotiated_formats);
         let mut out = vec![formats_pdu];
         if server_version >= 6 {
-            out.push(encode_quality_mode(HIGH_QUALITY_MODE));
+            out.push(encode_quality_mode(DYNAMIC_QUALITY_MODE));
         }
         out
     }
@@ -828,6 +1119,7 @@ impl RdpsndEngine {
             ));
         }
         if let Some(fmt) = self.format_at(format_no).cloned() {
+            self.update_active_codec_telemetry(format_no, &fmt);
             self.player.play(fmt, pcm.to_vec());
         }
         vec![encode_wave_confirm(timestamp, block_no)]
@@ -869,6 +1161,7 @@ impl RdpsndEngine {
             ));
         }
         if let Some(fmt) = self.format_at(format_no).cloned() {
+            self.update_active_codec_telemetry(format_no, &fmt);
             self.player.play(fmt, pcm);
         }
         vec![encode_wave_confirm(timestamp, block_no)]
@@ -1078,9 +1371,27 @@ mod tests {
     }
 
     #[test]
-    fn selects_and_prioritizes_pcm_formats_deterministically() {
-        let adpcm = PcmAudioFormat {
-            format_tag: 0x0002,
+    fn selects_and_prioritizes_adpcm_and_pcm_formats_deterministically() {
+        let unsupported_mp3 = PcmAudioFormat {
+            format_tag: 0x0055,
+            n_channels: 2,
+            n_samples_per_sec: 44_100,
+            n_avg_bytes_per_sec: 16_000,
+            n_block_align: 1,
+            bits_per_sample: 0,
+            extra_data: Vec::new(),
+        };
+        let ima_adpcm = PcmAudioFormat {
+            format_tag: WAVE_FORMAT_DVI_ADPCM_TAG,
+            n_channels: 2,
+            n_samples_per_sec: 44_100,
+            n_avg_bytes_per_sec: 44_100,
+            n_block_align: 512,
+            bits_per_sample: 4,
+            extra_data: Vec::new(),
+        };
+        let ms_adpcm = PcmAudioFormat {
+            format_tag: WAVE_FORMAT_ADPCM_TAG,
             n_channels: 2,
             n_samples_per_sec: 44_100,
             n_avg_bytes_per_sec: 44_100,
@@ -1104,7 +1415,9 @@ mod tests {
         let stereo_48k = pcm_fmt(48_000, 2, 16);
 
         let selected = select_supported_pcm_formats(&[
-            adpcm,
+            unsupported_mp3,
+            ms_adpcm.clone(),
+            ima_adpcm.clone(),
             extensible_48k.clone(),
             mono_22k.clone(),
             stereo_44k.clone(),
@@ -1112,11 +1425,13 @@ mod tests {
             stereo_48k.clone(),
         ]);
 
-        assert_eq!(selected.len(), 4);
-        assert_eq!(selected[0], stereo_48k);
-        assert_eq!(selected[1], stereo_44k);
-        assert_eq!(selected[2], mono_22k);
-        assert_eq!(selected[3], extensible_48k);
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected[0], ima_adpcm);
+        assert_eq!(selected[1], ms_adpcm);
+        assert_eq!(selected[2], stereo_48k);
+        assert_eq!(selected[3], stereo_44k);
+        assert_eq!(selected[4], mono_22k);
+        assert_eq!(selected[5], extensible_48k);
     }
 
     #[test]
@@ -1134,8 +1449,8 @@ mod tests {
             u32::from_le_bytes([replies[0][4], replies[0][5], replies[0][6], replies[0][7]]),
             TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME
         );
-        // Second reply is HIGH_QUALITY SNDQUALITYMODE
-        assert_eq!(replies[1], vec![SNDC_QUALITYMODE, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        // Second reply is DYNAMIC_QUALITY_MODE (0x0000) SNDQUALITYMODE
+        assert_eq!(replies[1], vec![SNDC_QUALITYMODE, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
 
         // Server sends SNDC_TRAINING with raw wPackSize = 1024 and 1016 dummy bytes
         let mut train_body = Vec::with_capacity(1020);
@@ -1212,5 +1527,66 @@ mod tests {
         let pcm_48k = pcm_fmt(48_000, 2, 16);
         let selected = select_supported_pcm_formats(&[ieee_48k.clone(), pcm_48k.clone()]);
         assert_eq!(selected, vec![pcm_48k, ieee_48k]);
+    }
+
+    #[test]
+    fn decodes_ima_adpcm_mono_and_stereo_blocks() {
+        // Mono block: 4-byte header (pred=100, idx=0, pad=0) + 1 byte (2 nibbles: 0x10 -> low=0, high=1)
+        let mut mono_blk = Vec::new();
+        mono_blk.extend_from_slice(&100_i16.to_le_bytes());
+        mono_blk.push(0); // step index 0 (step = 7)
+        mono_blk.push(0);
+        mono_blk.push(0x10); // low=0 (+step>>3 = 0), high=1 (+step>>3 + step>>2 = 0 + 1 = 1)
+        let decoded_mono = decode_ima_adpcm_to_i16_pcm(&mono_blk, 1, 5);
+        assert_eq!(decoded_mono.len(), 6);
+        assert_eq!(i16::from_le_bytes([decoded_mono[0], decoded_mono[1]]), 100);
+        assert_eq!(i16::from_le_bytes([decoded_mono[2], decoded_mono[3]]), 100);
+        assert_eq!(i16::from_le_bytes([decoded_mono[4], decoded_mono[5]]), 101);
+
+        // Stereo block: 8-byte header + 8 bytes (4 L + 4 R = 18 stereo sample pairs total)
+        let mut stereo_blk = Vec::new();
+        stereo_blk.extend_from_slice(&500_i16.to_le_bytes()); // L initial
+        stereo_blk.extend_from_slice(&[0, 0]);
+        stereo_blk.extend_from_slice(&(-500_i16).to_le_bytes()); // R initial
+        stereo_blk.extend_from_slice(&[0, 0]);
+        stereo_blk.extend_from_slice(&[0u8; 4]); // 8 zero nibbles L
+        stereo_blk.extend_from_slice(&[0x88u8; 4]); // 8 negative-zero nibbles R
+        let decoded_stereo = decode_ima_adpcm_to_i16_pcm(&stereo_blk, 2, 16);
+        assert_eq!(decoded_stereo.len(), 9 * 4);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[0], decoded_stereo[1]]), 500);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[2], decoded_stereo[3]]), -500);
+    }
+
+    #[test]
+    fn decodes_ms_adpcm_mono_and_stereo_blocks() {
+        // Mono block: header 7 bytes (pred=0 => coeff (256, 0), delta=16, samp1=200, samp2=100) + 1 byte (2 nibbles: +1, -1 = 0x1F)
+        let mut mono_blk = Vec::new();
+        mono_blk.push(0); // pred_idx = 0
+        mono_blk.extend_from_slice(&16_i16.to_le_bytes()); // delta
+        mono_blk.extend_from_slice(&200_i16.to_le_bytes()); // samp1
+        mono_blk.extend_from_slice(&100_i16.to_le_bytes()); // samp2
+        mono_blk.push(0x1F); // hi=+1 (+16), lo=-1 (-16)
+        let decoded_mono = decode_ms_adpcm_to_i16_pcm(&mono_blk, 1, 8, &[]);
+        assert_eq!(decoded_mono.len(), 8);
+        assert_eq!(i16::from_le_bytes([decoded_mono[0], decoded_mono[1]]), 100); // samp2
+        assert_eq!(i16::from_le_bytes([decoded_mono[2], decoded_mono[3]]), 200); // samp1
+        assert_eq!(i16::from_le_bytes([decoded_mono[4], decoded_mono[5]]), 216); // 200 + 1*16
+
+        // Stereo block: header 14 bytes + 1 byte (hi=0 L, lo=0 R) -> 3 stereo pairs (12 bytes)
+        let mut stereo_blk = Vec::new();
+        stereo_blk.extend_from_slice(&[0, 0]); // bPredictor[2]
+        stereo_blk.extend_from_slice(&16_i16.to_le_bytes()); // delta L
+        stereo_blk.extend_from_slice(&16_i16.to_le_bytes()); // delta R
+        stereo_blk.extend_from_slice(&300_i16.to_le_bytes()); // samp1 L
+        stereo_blk.extend_from_slice(&400_i16.to_le_bytes()); // samp1 R
+        stereo_blk.extend_from_slice(&100_i16.to_le_bytes()); // samp2 L
+        stereo_blk.extend_from_slice(&200_i16.to_le_bytes()); // samp2 R
+        stereo_blk.push(0x00);
+        let decoded_stereo = decode_ms_adpcm_to_i16_pcm(&stereo_blk, 2, 15, &[]);
+        assert_eq!(decoded_stereo.len(), 12);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[0], decoded_stereo[1]]), 100);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[2], decoded_stereo[3]]), 200);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[4], decoded_stereo[5]]), 300);
+        assert_eq!(i16::from_le_bytes([decoded_stereo[6], decoded_stereo[7]]), 400);
     }
 }

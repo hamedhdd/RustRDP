@@ -19,16 +19,20 @@ pub struct SessionTelemetry {
     static_channels: Mutex<Vec<String>>,
     wave_packets: AtomicU64,
     first_codec_logged: AtomicBool,
+    egfx_frames: AtomicU64,
+    egfx_decode_us: AtomicU64,
 }
 
 impl SessionTelemetry {
-    pub fn new(audio_enabled: bool, remotefx_enabled: bool) -> Self {
+    pub fn new(audio_enabled: bool, remotefx_enabled: bool, adaptive_gfx_enabled: bool) -> Self {
         let initial_audio = if audio_enabled {
             "Waiting for host"
         } else {
             "Off"
         };
-        let initial_codec = if remotefx_enabled {
+        let initial_codec = if adaptive_gfx_enabled {
+            "EGFX H.264 (requested)"
+        } else if remotefx_enabled {
             "RemoteFX (requested)"
         } else {
             "Bitmap (requested)"
@@ -43,7 +47,21 @@ impl SessionTelemetry {
             static_channels: Mutex::new(Vec::new()),
             wave_packets: AtomicU64::new(0),
             first_codec_logged: AtomicBool::new(false),
+            egfx_frames: AtomicU64::new(0),
+            egfx_decode_us: AtomicU64::new(0),
         }
+    }
+
+    pub fn record_egfx_frame(&self, decode_elapsed: std::time::Duration) {
+        self.egfx_frames.fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(decode_elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.egfx_decode_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn take_egfx_perf_delta(&self) -> (u64, u64) {
+        let frames = self.egfx_frames.swap(0, Ordering::AcqRel);
+        let us = self.egfx_decode_us.swap(0, Ordering::AcqRel);
+        (frames, us)
     }
 
     pub fn set_audio_status(&self, status: impl Into<String>) {
