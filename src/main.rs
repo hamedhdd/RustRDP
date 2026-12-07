@@ -15,6 +15,7 @@ mod rdp_file;
 mod renderer;
 mod session;
 mod session_window;
+mod software_host;
 mod storage;
 mod theme;
 mod tls;

@@ -1,9 +1,8 @@
 use std::panic::{self, AssertUnwindSafe};
 
-use eframe::egui::{self, ViewportBuilder};
+use eframe::egui::ViewportBuilder;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
-use egui_software_backend::SoftwareBackendAppConfiguration;
 use tracing::{info, warn};
 
 use crate::artwork::load_app_icon;
@@ -256,6 +255,10 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
                 viewport: main_viewport_builder(),
                 renderer: eframe::Renderer::Wgpu,
                 wgpu_options: WgpuConfiguration {
+                    // Low-latency presentation: avoid double VSync stall and multi-frame queue lag
+                    // (Windows DWM already composites borderless/windowed apps tear-free).
+                    present_mode: wgpu::PresentMode::AutoNoVsync,
+                    desired_maximum_frame_latency: Some(1),
                     wgpu_setup: WgpuSetup::Existing(existing),
                     ..Default::default()
                 },
@@ -292,21 +295,12 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
     }
 
     let sw_label = if remote_session {
-        "CPU software · GDI (Remote Desktop safe)".to_owned()
+        "CPU direct GDI · BitBlt (Remote Desktop fast-path)".to_owned()
     } else {
-        "CPU software · GDI".to_owned()
+        "CPU direct GDI · BitBlt".to_owned()
     };
-    info!(backend = %sw_label, "Launching RustRDP with CPU software renderer");
-    run_software_gui(args, sw_label)
-}
-
-fn run_software_gui(args: CliArgs, backend_label: String) -> Result<()> {
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(main_viewport_builder());
-
-    egui_software_backend::run_app_with_software_backend(settings, move |_ctx: egui::Context| {
-        RdpClientApp::new(&args, backend_label.clone())
-    })
-    .map_err(|e| RdpClientError::Window(format!("CPU software renderer failed: {e}")))
+    info!(backend = %sw_label, "Launching RustRDP with direct-blit CPU GDI renderer");
+    crate::software_host::run_direct_software_gui(args, sw_label, main_viewport_builder())
 }
 
 #[cfg(test)]

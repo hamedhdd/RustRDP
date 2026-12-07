@@ -17,6 +17,7 @@ use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
 use crate::session::SessionCommand;
+use crate::software_host::DirectBlitTarget;
 use crate::theme::{
     ACCENT, ACCENT_TEXT, CARD_BG, CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT,
     LAYER_BG, LIVE_GREEN, MICA_RAIL, STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED,
@@ -91,6 +92,9 @@ pub struct ActiveSessionWindow {
     /// Never written to disk.
     pub session_config: RdpConfig,
     pub codec_label: String,
+    pub direct_blit_mode: bool,
+    pub direct_blit_target: Option<DirectBlitTarget>,
+    pub pending_outcome: SessionViewportOutcome,
 
     rdp_texture: Option<TextureHandle>,
     upload_scratch: Vec<u8>,
@@ -150,6 +154,9 @@ impl ActiveSessionWindow {
             start_fullscreen,
             session_config,
             codec_label,
+            direct_blit_mode: false,
+            direct_blit_target: None,
+            pending_outcome: SessionViewportOutcome::KeepOpen,
             rdp_texture: None,
             upload_scratch: Vec::new(),
             translator: InputTranslator::default(),
@@ -247,8 +254,97 @@ impl ActiveSessionWindow {
         self.frame_timestamps.len()
     }
 
-    /// Renders this RDP session in its own separate native OS window (or embedded window in CPU mode).
+    /// Renders this RDP session inside an independent deferred native OS viewport (`show_viewport_deferred`).
+    /// Runs directly on the child window's swapchain without waking or re-rendering the parent Devices gallery.
+    pub fn render_deferred_contents(&mut self, ctx: &egui::Context) -> SessionViewportOutcome {
+        if !self.poll_events() {
+            return SessionViewportOutcome::Close;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            info!(addr = %self.active_addr, "RDP session window closed by user");
+            return SessionViewportOutcome::Close;
+        }
+
+        if self.pending_fullscreen_apply {
+            self.pending_fullscreen_apply = false;
+            self.set_borderless_fullscreen(ctx, true);
+        } else if let Some(b) = self.pending_bounds_reapply.take() {
+            let ppp = ctx.pixels_per_point().max(1.0);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                b.left as f32 / ppp,
+                b.top as f32 / ppp,
+            )));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                b.width as f32 / ppp,
+                b.height as f32 / ppp,
+            )));
+        }
+
+        let mut outcome = SessionViewportOutcome::KeepOpen;
+        match self.status.clone() {
+            SessionWindowStatus::Connecting => {
+                let mut keep_open = true;
+                self.render_connecting_screen(ctx, &mut keep_open);
+                if !keep_open {
+                    outcome = SessionViewportOutcome::Close;
+                }
+            }
+            SessionWindowStatus::CertificatePrompt {
+                expected_fingerprint,
+                actual_fingerprint,
+            } => {
+                if self.is_fullscreen {
+                    self.set_borderless_fullscreen(ctx, false);
+                }
+                self.render_certificate_screen(
+                    ctx,
+                    expected_fingerprint.as_deref(),
+                    &actual_fingerprint,
+                    &mut outcome,
+                );
+            }
+            SessionWindowStatus::Reconnecting {
+                attempt,
+                max_attempts,
+                last_error,
+                retry_at,
+            } => {
+                if self.is_fullscreen {
+                    self.set_borderless_fullscreen(ctx, false);
+                }
+                self.render_reconnecting_screen(
+                    ctx,
+                    attempt,
+                    max_attempts,
+                    &last_error,
+                    retry_at,
+                    &mut outcome,
+                );
+            }
+            SessionWindowStatus::Failed(err) => {
+                if self.is_fullscreen {
+                    self.set_borderless_fullscreen(ctx, false);
+                }
+                let mut keep_open = true;
+                self.render_error_screen(ctx, &err, &mut keep_open);
+                if !keep_open {
+                    outcome = SessionViewportOutcome::Close;
+                }
+            }
+            SessionWindowStatus::Connected => {
+                let mut keep_open = true;
+                self.render_active_desktop(ctx, &mut keep_open);
+                if !keep_open {
+                    outcome = SessionViewportOutcome::Close;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Renders this RDP session in embedded mode (CPU direct GDI host).
     pub fn render_viewport(&mut self, root_ctx: &egui::Context) -> SessionViewportOutcome {
+        self.direct_blit_target = None;
         let ppp = root_ctx.pixels_per_point().max(1.0);
         let builder = self.build_viewport_builder(ppp);
         let mut outcome = SessionViewportOutcome::KeepOpen;
@@ -346,7 +442,7 @@ impl ActiveSessionWindow {
         outcome
     }
 
-    fn build_viewport_builder(&self, ppp: f32) -> ViewportBuilder {
+    pub fn build_viewport_builder(&self, ppp: f32) -> ViewportBuilder {
         let mut builder = ViewportBuilder::default()
             .with_title(&self.title)
             .with_icon(load_app_icon())
@@ -880,8 +976,15 @@ impl ActiveSessionWindow {
                 let mut should_disconnect = false;
 
                 if self.is_fullscreen {
+                    // In direct-blit CPU mode, keep the CentralPanel frame transparent so
+                    // EguiSoftwareRender does not paint an 8 MB black quad over the direct GDI blit.
+                    let panel_frame = if self.direct_blit_mode {
+                        egui::Frame::NONE
+                    } else {
+                        egui::Frame::NONE.fill(Color32::BLACK)
+                    };
                     egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                        .frame(panel_frame)
                         .show(ctx, |ui| {
                             self.render_desktop_canvas(
                                 ctx,
@@ -1019,9 +1122,26 @@ impl ActiveSessionWindow {
         });
     }
 
+    fn use_direct_blit(&self) -> bool {
+        self.direct_blit_mode
+            && (self.is_fullscreen || self.scaling_mode != ScalingMode::OneToOne)
+    }
+
     fn upload_pending_framebuffer(&mut self, ctx: &egui::Context) {
-        // Use NEAREST filtering in CPU software mode (3-5x faster than software bilinear)
-        // and crisp 1:1 native pixel rendering; LINEAR on GPU when scaled.
+        if self.use_direct_blit() {
+            // Direct GDI fast-path: zero ColorImage allocation, zero egui TextureHandle upload!
+            let (w, h) = self.framebuffer.dimensions();
+            if w > 0 && h > 0 {
+                self.desktop_width = w;
+                self.desktop_height = h;
+                if self.framebuffer.has_pending_update() {
+                    self.frame_timestamps.push_back(Instant::now());
+                }
+            }
+            return;
+        }
+
+        // Use NEAREST filtering in fullscreen / 1:1 native resolution; LINEAR when scaled on GPU.
         let tex_opts = if ctx.embed_viewports()
             || self.is_fullscreen
             || self.scaling_mode == ScalingMode::OneToOne
@@ -1031,13 +1151,15 @@ impl ActiveSessionWindow {
             TextureOptions::LINEAR
         };
 
-        // Upload at most ONE coalesced dirty-rect or full frame per VSync (zero allocations after warmup)
+        // Upload at most ONE coalesced dirty-rect or full frame per VSync.
+        // RDP framebuffers are always 100% opaque (A=255), so `from_rgba_premultiplied`
+        // skips expensive per-pixel sRGB/alpha premultiplication on CPU.
         match self.framebuffer.take_pending_upload(&mut self.upload_scratch) {
             PendingGpuUpload::Full { width, height } => {
                 self.frame_timestamps.push_back(Instant::now());
                 self.desktop_width = width;
                 self.desktop_height = height;
-                let image = ColorImage::from_rgba_unmultiplied(
+                let image = ColorImage::from_rgba_premultiplied(
                     [usize::from(width), usize::from(height)],
                     &self.upload_scratch,
                 );
@@ -1055,7 +1177,7 @@ impl ActiveSessionWindow {
             PendingGpuUpload::Partial(rect) => {
                 if let Some(tex) = self.rdp_texture.as_mut() {
                     self.frame_timestamps.push_back(Instant::now());
-                    let patch = ColorImage::from_rgba_unmultiplied(
+                    let patch = ColorImage::from_rgba_premultiplied(
                         [rect.width, rect.height],
                         &self.upload_scratch,
                     );
@@ -1088,6 +1210,68 @@ impl ActiveSessionWindow {
         should_disconnect: &mut bool,
     ) {
         let mut pointer_over_fs_bar = false;
+
+        if self.use_direct_blit() {
+            let (fb_w, fb_h) = self.framebuffer.dimensions();
+            if fb_w == 0 || fb_h == 0 {
+                ui.centered_and_justified(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Waiting for initial remote frame")
+                                .size(13.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                });
+                return;
+            }
+
+            let tex_size = Vec2::new(f32::from(fb_w), f32::from(fb_h));
+            let avail = ui.available_size();
+            let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
+            let draw_size = tex_size * scale;
+
+            let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+            let image_rect = Rect::from_center_size(rect.center(), draw_size);
+
+            if response.clicked() || response.hovered() {
+                response.request_focus();
+            }
+
+            let has_top_overlay =
+                self.is_fullscreen && (self.fullscreen_bar_pinned || self.fullscreen_bar_visible);
+            if self.is_fullscreen {
+                let (hovered, bar_disc, bar_win) = self.render_fullscreen_bar(ctx);
+                pointer_over_fs_bar = hovered;
+                if bar_disc {
+                    *should_disconnect = true;
+                }
+                if bar_win {
+                    *toggle_fullscreen = true;
+                }
+            }
+
+            self.direct_blit_target = Some(DirectBlitTarget {
+                framebuffer: Arc::clone(&self.framebuffer),
+                image_rect_pts: image_rect,
+                is_fullscreen: self.is_fullscreen,
+                has_top_overlay,
+            });
+
+            if !pointer_over_fs_bar {
+                self.forward_input_events(
+                    ctx,
+                    image_rect,
+                    tex_size,
+                    response.has_focus(),
+                    toggle_fs_shortcut,
+                );
+            }
+            return;
+        }
+
         let Some(tex) = self.rdp_texture.as_ref() else {
             ui.centered_and_justified(|ui| {
                 ui.horizontal(|ui| {
@@ -1228,6 +1412,11 @@ impl ActiveSessionWindow {
 
         let show_bar = self.fullscreen_bar_pinned || self.fullscreen_bar_visible;
         if !show_bar {
+            if self.direct_blit_mode {
+                // Keep zero egui primitives over the fullscreen direct-blit desktop;
+                // moving pointer to y <= 10px automatically reveals the floating bar.
+                return (false, false, false);
+            }
             egui::Area::new(egui::Id::new(("rdp_fs_handle", self.viewport_id)))
                 .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
                 .order(Order::Tooltip)

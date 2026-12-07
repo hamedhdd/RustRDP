@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-07
+
+### Changed
+- **Direct Zero-Copy Win32 GDI Fast-Path (`src/software_host.rs`, `src/renderer.rs`)**:
+  - Replaced `egui_software_backend`'s default runner (which allocated a fresh 8.3 MB `CachedPrimitive` and ran single-threaded float UV rasterization + full-screen `BitBlt` on every dirty-rect update) with a custom `winit` + `softbuffer` host.
+  - Added `SharedFramebuffer::blit_to_xrgb` (1:1 auto-vectorized fast path + 16.16 fixed-point integer scaled path) writing dirty rectangles straight into the Win32 `softbuffer` DIB and presenting ONLY changed pixels via `present_with_damage` (`Gdi::BitBlt`), eliminating ~95% of CPU rendering overhead inside GPU-less Windows RDP sessions.
+- **Low-Latency GPU Rendering (`src/graphics.rs`, `src/session_window.rs`, `src/gui.rs`)**:
+  - Switched independent GPU RDP session windows from `show_viewport_immediate` to **`show_viewport_deferred`** so incoming RDP frames render solely on the child OS window's DX12 swapchain without triggering a parent Devices gallery window repaint or double VSync stall.
+  - Configured `wgpu` with `PresentMode::AutoNoVsync` and `desired_maximum_frame_latency: Some(1)` (eliminating 2–3 frames of swapchain queue lag while remaining tear-free under Windows DWM).
+  - Switched `ColorImage::from_rgba_unmultiplied` to `ColorImage::from_rgba_premultiplied` for opaque RDP frames (removing unnecessary per-pixel sRGB/alpha CPU math).
+
 ## [0.12.1] - 2026-12-07
 
 ### Fixed

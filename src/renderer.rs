@@ -131,6 +131,143 @@ impl SharedFramebuffer {
         !self.repaint_pending.swap(true, Ordering::AcqRel)
     }
 
+    /// Returns the current decoded framebuffer dimensions `(width, height)`, or `(0, 0)` before the first frame.
+    pub fn dimensions(&self) -> (u16, u16) {
+        let state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (state.width, state.height)
+    }
+
+    /// Returns `true` if there is an unconsumed dirty region or full frame update waiting.
+    pub fn has_pending_update(&self) -> bool {
+        let state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.full_dirty || state.dirty_rect.is_some()
+    }
+
+    /// Direct zero-allocation fast-path blit from the shared RGBA32 framebuffer straight into a
+    /// `softbuffer` XRGB (`0x00RRGGBB`) pixel slice (used by the CPU GDI host to bypass `egui`
+    /// software mesh rasterization completely).
+    ///
+    /// - `target`: `[dst_x, dst_y, dst_rect_w, dst_rect_h]` in physical pixels within `dst`.
+    /// - `force_full`: blits the entire `target` rect even when only a partial dirty rect changed
+    ///   (e.g., on window resize, scroll, or first frame).
+    /// - Returns the exact physical pixel damage rect `[x, y, w, h]` written into `dst`, or `None`
+    ///   if no pixels needed updating.
+    pub fn blit_to_xrgb(
+        &self,
+        dst: &mut [u32],
+        dst_stride: usize,
+        dst_height: usize,
+        target: [usize; 4],
+        force_full: bool,
+    ) -> Option<[usize; 4]> {
+        self.repaint_pending.store(false, Ordering::Release);
+
+        let mut state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let src_w = usize::from(state.width);
+        let src_h = usize::from(state.height);
+        if src_w == 0 || src_h == 0 || state.rgba.len() < src_w * src_h * 4 {
+            return None;
+        }
+
+        let [tx, ty, tw, th] = target;
+        if tw == 0 || th == 0 || dst_stride == 0 || dst_height == 0 {
+            return None;
+        }
+
+        let dirty = if force_full || state.full_dirty {
+            state.full_dirty = false;
+            state.dirty_rect = None;
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: src_w,
+                height: src_h,
+            }
+        } else if let Some(rect) = state.dirty_rect.take() {
+            rect
+        } else {
+            return None;
+        };
+
+        // Fast 1:1 native pixel path (zero scaling math, tight auto-vectorized loop)
+        if tw == src_w && th == src_h {
+            let x0 = dirty.x.min(src_w);
+            let y0 = dirty.y.min(src_h);
+            let x1 = (dirty.x + dirty.width).min(src_w);
+            let y1 = (dirty.y + dirty.height).min(src_h);
+
+            let dx0 = (tx + x0).min(dst_stride);
+            let dy0 = (ty + y0).min(dst_height);
+            let dx1 = (tx + x1).min(dst_stride);
+            let dy1 = (ty + y1).min(dst_height);
+            if dx0 >= dx1 || dy0 >= dy1 {
+                return None;
+            }
+            let copy_w = dx1 - dx0;
+            let src_x0 = dx0 - tx;
+
+            for dy in dy0..dy1 {
+                let sy = dy - ty;
+                let src_row_start = (sy * src_w + src_x0) * 4;
+                let src_row = &state.rgba[src_row_start..src_row_start + copy_w * 4];
+                let dst_row_start = dy * dst_stride + dx0;
+                let dst_row = &mut dst[dst_row_start..dst_row_start + copy_w];
+                for (dst_px, src_px) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst_px = ((src_px[0] as u32) << 16)
+                        | ((src_px[1] as u32) << 8)
+                        | (src_px[2] as u32);
+                }
+            }
+
+            return Some([dx0, dy0, dx1 - dx0, dy1 - dy0]);
+        }
+
+        // Fixed-point 16.16 integer nearest-neighbor scaled path (only updates affected destination rows/cols)
+        let dx0 = (tx + (dirty.x * tw) / src_w).min(dst_stride);
+        let dy0 = (ty + (dirty.y * th) / src_h).min(dst_height);
+        let dx1 = (tx + ((dirty.x + dirty.width) * tw).div_ceil(src_w))
+            .min(tx + tw)
+            .min(dst_stride);
+        let dy1 = (ty + ((dirty.y + dirty.height) * th).div_ceil(src_h))
+            .min(ty + th)
+            .min(dst_height);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            return None;
+        }
+
+        let step_x = ((src_w as u64) << 16) / (tw as u64);
+        let step_y = ((src_h as u64) << 16) / (th as u64);
+        let x_start_fp = ((dx0 - tx) as u64) * step_x;
+
+        for dy in dy0..dy1 {
+            let sy = ((((dy - ty) as u64) * step_y) >> 16).min((src_h - 1) as u64) as usize;
+            let src_row_base = sy * src_w * 4;
+            let dst_row_start = dy * dst_stride + dx0;
+            let dst_row = &mut dst[dst_row_start..dst_row_start + (dx1 - dx0)];
+            let mut sx_fp = x_start_fp;
+            for dst_px in dst_row.iter_mut() {
+                let sx = (sx_fp >> 16).min((src_w - 1) as u64) as usize;
+                let off = src_row_base + sx * 4;
+                *dst_px = ((state.rgba[off] as u32) << 16)
+                    | ((state.rgba[off + 1] as u32) << 8)
+                    | (state.rgba[off + 2] as u32);
+                sx_fp += step_x;
+            }
+        }
+
+        Some([dx0, dy0, dx1 - dx0, dy1 - dy0])
+    }
+
     /// Consumes the latest pending update into `scratch` (reusing its allocation)
     /// so the GPU texture upload runs with zero per-frame allocations.
     pub fn take_pending_upload(&self, scratch: &mut Vec<u8>) -> PendingGpuUpload {
@@ -307,5 +444,40 @@ mod tests {
             }
             _ => panic!("expected coalesced partial upload"),
         }
+    }
+
+    #[test]
+    fn direct_xrgb_blit_writes_only_dirty_rect_and_converts_colors() {
+        let fb = SharedFramebuffer::new();
+        let mut frame = vec![0u8; 8 * 8 * 4];
+        let idx = (3 * 8 + 2) * 4;
+        frame[idx..idx + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+        fb.write_region(8, 8, &frame, None);
+
+        let mut dst = vec![0u32; 16 * 16];
+        let dmg = fb
+            .blit_to_xrgb(&mut dst, 16, 16, [4, 2, 8, 8], false)
+            .expect("initial full blit");
+        assert_eq!(dmg, [4, 2, 8, 8]);
+        assert_eq!(dst[(2 + 3) * 16 + (4 + 2)], 0x0012_3456);
+
+        let p_idx = (1 * 8 + 1) * 4;
+        frame[p_idx..p_idx + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        fb.write_region(
+            8,
+            8,
+            &frame,
+            Some(DirtyRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            }),
+        );
+        let dmg2 = fb
+            .blit_to_xrgb(&mut dst, 16, 16, [4, 2, 8, 8], false)
+            .expect("partial blit");
+        assert_eq!(dmg2, [5, 3, 2, 2]);
+        assert_eq!(dst[(2 + 1) * 16 + (4 + 1)], 0x00AA_BBCC);
     }
 }

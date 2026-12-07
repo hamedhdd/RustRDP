@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -25,6 +26,7 @@ use crate::session::run_active_session;
 use crate::session_window::{
     ActiveSessionWindow, SessionEvent, SessionViewportOutcome, SessionWindowStatus,
 };
+use crate::software_host::DirectBlitTarget;
 use crate::storage::{self, PcProfile, ProfileStore, SortMode};
 use crate::theme::{
     configure_windows11_theme, ACCENT, ACCENT_TEXT, CARD_BG, CARD_FOOTER, CARD_FOOTER_HOVER,
@@ -156,13 +158,15 @@ pub struct RdpClientApp {
     banner_notice: Option<String>,
 
     next_session_seq: u64,
-    sessions: Vec<ActiveSessionWindow>,
+    sessions: Vec<Arc<Mutex<ActiveSessionWindow>>>,
     card_texture: Option<TextureHandle>,
     clipboard_host: NativeClipboardHost,
 
     theme_applied: bool,
     cli_auto_connect: Option<(PcProfile, String)>,
     graphics_backend_label: String,
+    direct_blit_mode: bool,
+    last_direct_blit_target: Option<DirectBlitTarget>,
 }
 
 impl RdpClientApp {
@@ -217,7 +221,17 @@ impl RdpClientApp {
             theme_applied: false,
             cli_auto_connect,
             graphics_backend_label,
+            direct_blit_mode: false,
+            last_direct_blit_target: None,
         }
+    }
+
+    pub fn set_direct_blit_mode(&mut self, enabled: bool) {
+        self.direct_blit_mode = enabled;
+    }
+
+    pub fn take_direct_blit_target(&mut self) -> Option<DirectBlitTarget> {
+        self.last_direct_blit_target.take()
     }
 
     fn launch_session_window(&mut self, ctx: &egui::Context, profile: PcProfile, password: String) {
@@ -311,13 +325,14 @@ impl RdpClientApp {
             placeholder_fb,
             placeholder_ev_rx,
         );
+        session_window.direct_blit_mode = self.direct_blit_mode;
 
         match self.spawn_session_worker(ctx, &mut session_window, trusted_fingerprint, seq) {
             Ok(()) => {
                 self.connect_prompt = None;
                 self.editor = None;
                 self.banner_error = None;
-                self.sessions.push(session_window);
+                self.sessions.push(Arc::new(Mutex::new(session_window)));
             }
             Err(e) => {
                 self.banner_error = Some(format!("failed to start RDP session thread: {e}"));
@@ -466,7 +481,9 @@ impl RdpClientApp {
 
     fn has_active_session(&self, profile_id: &str) -> bool {
         self.sessions.iter().any(|s| {
-            s.profile_id == profile_id && matches!(s.status, SessionWindowStatus::Connected)
+            s.lock().is_ok_and(|g| {
+                g.profile_id == profile_id && matches!(g.status, SessionWindowStatus::Connected)
+            })
         })
     }
 
@@ -1156,12 +1173,19 @@ impl RdpClientApp {
                     });
                 }
                 CardAction::FocusSession(profile_id) => {
-                    if let Some(s) = self.sessions.iter().find(|s| s.profile_id == profile_id) {
-                        s.focus(ctx);
+                    if let Some(s) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.lock().is_ok_and(|g| g.profile_id == profile_id))
+                    {
+                        if let Ok(g) = s.lock() {
+                            g.focus(ctx);
+                        }
                     }
                 }
                 CardAction::DisconnectSession(profile_id) => {
-                    self.sessions.retain(|s| s.profile_id != profile_id);
+                    self.sessions
+                        .retain(|s| s.lock().is_ok_and(|g| g.profile_id != profile_id));
                 }
                 CardAction::ToggleFavorite(id) => {
                     if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
@@ -2020,63 +2044,123 @@ impl RdpClientApp {
             self.launch_session_window(ctx, profile, password);
         }
 
+        self.last_direct_blit_target = None;
+
         // 1. Render the Main Windows 11 Devices Gallery window unless an embedded
         //    software-mode session currently owns the full viewport in borderless fullscreen
-        let embedded_fullscreen =
-            ctx.embed_viewports() && self.sessions.iter().any(|s| s.is_fullscreen());
+        let embedded_fullscreen = ctx.embed_viewports()
+            && self
+                .sessions
+                .iter()
+                .any(|s| s.lock().is_ok_and(|g| g.is_fullscreen()));
         if !embedded_fullscreen {
             self.render_gallery_shell(ctx);
             self.render_rdp_import_modal(ctx);
         }
 
-        // 2. Poll and render each active RDP session in its own separate window
-        //    (or embedded window when running on the CPU GDI software fallback)
+        // 2. Poll and render each active RDP session:
+        //    - On GPU (`eframe` / DX12): use `show_viewport_deferred` so incoming RDP frames render
+        //      independently on the child window's swapchain without re-rendering the parent gallery.
+        //    - On CPU direct GDI (`software_host`): render inline with zero-copy direct BitBlt.
         let mut still_open = Vec::with_capacity(self.sessions.len());
         let mut sessions = std::mem::take(&mut self.sessions);
-        for mut session in sessions.drain(..) {
-            if !session.poll_events() {
-                continue;
-            }
-            match session.render_viewport(ctx) {
+        let embedded_mode = ctx.embed_viewports();
+        let ppp = ctx.pixels_per_point().max(1.0);
+
+        for session_arc in sessions.drain(..) {
+            let outcome = if embedded_mode {
+                let mut g = match session_arc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if !g.poll_events() {
+                    SessionViewportOutcome::Close
+                } else {
+                    let out = g.render_viewport(ctx);
+                    if let Some(blit) = g.direct_blit_target.take() {
+                        // Prefer fullscreen blit target; otherwise keep the topmost active window's target
+                        if blit.is_fullscreen || self.last_direct_blit_target.is_none() {
+                            self.last_direct_blit_target = Some(blit);
+                        }
+                    }
+                    out
+                }
+            } else {
+                let (viewport_id, builder, prior_outcome) = {
+                    let mut g = match session_arc.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let prior =
+                        std::mem::replace(&mut g.pending_outcome, SessionViewportOutcome::KeepOpen);
+                    (g.viewport_id, g.build_viewport_builder(ppp), prior)
+                };
+
+                if prior_outcome != SessionViewportOutcome::KeepOpen {
+                    prior_outcome
+                } else {
+                    let child_arc = Arc::clone(&session_arc);
+                    let parent_ctx = ctx.clone();
+                    ctx.show_viewport_deferred(viewport_id, builder, move |child_ctx, _class| {
+                        let mut g = match child_arc.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        let res = g.render_deferred_contents(child_ctx);
+                        if res != SessionViewportOutcome::KeepOpen {
+                            g.pending_outcome = res;
+                            parent_ctx.request_repaint();
+                        }
+                    });
+                    SessionViewportOutcome::KeepOpen
+                }
+            };
+
+            match outcome {
                 SessionViewportOutcome::KeepOpen => {
-                    still_open.push(session);
+                    still_open.push(session_arc);
                 }
                 SessionViewportOutcome::Close => {}
                 SessionViewportOutcome::TrustCertificate(fp) => {
-                    if let Some(p) = self
-                        .store
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id == session.profile_id)
-                    {
+                    let profile_id = session_arc
+                        .lock()
+                        .map(|g| g.profile_id.clone())
+                        .unwrap_or_default();
+                    if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == profile_id) {
                         p.trusted_cert_fingerprint = Some(fp.clone());
                         storage::save_profiles(&self.store);
                     }
                     let seq = self.next_session_seq;
                     self.next_session_seq += 1;
-                    if let Err(e) = self.spawn_session_worker(ctx, &mut session, Some(fp), seq) {
-                        session.status = SessionWindowStatus::Failed(format!(
-                            "Failed to restart session after trusting certificate: {e}"
-                        ));
+                    if let Ok(mut g) = session_arc.lock() {
+                        if let Err(e) = self.spawn_session_worker(ctx, &mut g, Some(fp), seq) {
+                            g.status = SessionWindowStatus::Failed(format!(
+                                "Failed to restart session after trusting certificate: {e}"
+                            ));
+                        }
                     }
-                    still_open.push(session);
+                    still_open.push(session_arc);
                 }
                 SessionViewportOutcome::ReconnectNow => {
+                    let profile_id = session_arc
+                        .lock()
+                        .map(|g| g.profile_id.clone())
+                        .unwrap_or_default();
                     let trusted_fp = self
                         .store
                         .profiles
                         .iter()
-                        .find(|p| p.id == session.profile_id)
+                        .find(|p| p.id == profile_id)
                         .and_then(|p| p.trusted_cert_fingerprint.clone());
                     let seq = self.next_session_seq;
                     self.next_session_seq += 1;
-                    if let Err(e) =
-                        self.spawn_session_worker(ctx, &mut session, trusted_fp, seq)
-                    {
-                        session.status =
-                            SessionWindowStatus::Failed(format!("Reconnect failed: {e}"));
+                    if let Ok(mut g) = session_arc.lock() {
+                        if let Err(e) = self.spawn_session_worker(ctx, &mut g, trusted_fp, seq) {
+                            g.status =
+                                SessionWindowStatus::Failed(format!("Reconnect failed: {e}"));
+                        }
                     }
-                    still_open.push(session);
+                    still_open.push(session_arc);
                 }
             }
         }
@@ -2090,16 +2174,6 @@ impl RdpClientApp {
 
 impl eframe::App for RdpClientApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.render_frame(ctx);
-    }
-}
-
-impl egui_software_backend::App for RdpClientApp {
-    fn update(
-        &mut self,
-        ctx: &egui::Context,
-        _backend: &mut egui_software_backend::SoftwareBackend,
-    ) {
         self.render_frame(ctx);
     }
 }

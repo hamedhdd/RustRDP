@@ -1499,14 +1499,10 @@ version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6ef5462191b3a8fa6b5dced74ae449223325350746bf2d56c79483d431200c5"
 dependencies = [
- "bytemuck",
  "constify",
  "egui",
- "egui-winit",
  "rayon",
- "softbuffer",
  "strength_reduce",
- "winit",
 ]
 
 [[package]]
@@ -4118,24 +4114,29 @@ dependencies = [
 
 [[package]]
 name = "rust-rdp-client"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
+ "bytemuck",
  "clap",
  "eframe",
+ "egui-winit",
  "egui_software_backend",
  "image",
  "ironrdp",
  "ironrdp-tls",
  "ironrdp-tokio",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",
+ "softbuffer",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "wgpu",
  "windows-sys 0.59.0",
+ "winit",
  "winresource",
 ]
 
