@@ -238,3 +238,158 @@ pub fn draw_dots_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         painter.circle_filled(Pos2::new(cx + dx, cy), 1.35, color);
     }
 }
+
+/// Draws a Windows RDP connection-bar pushpin icon (upright when pinned, tilted 42° when unpinned).
+pub fn draw_pin_icon(painter: &egui::Painter, rect: Rect, pinned: bool, color: Color32) {
+    let c = rect.center();
+    let angle = if pinned { 0.0_f32 } else { 42.0_f32.to_radians() };
+    let (sin_a, cos_a) = angle.sin_cos();
+    let pt = |dx: f32, dy: f32| -> Pos2 {
+        Pos2::new(c.x + dx * cos_a - dy * sin_a, c.y + dx * sin_a + dy * cos_a)
+    };
+
+    let stroke = Stroke::new(1.4, color);
+
+    // Pushpin head cap + body + collar
+    let body = vec![
+        pt(-2.8, -5.2),
+        pt(2.8, -5.2),
+        pt(2.2, -1.0),
+        pt(4.2, 1.0),
+        pt(-4.2, 1.0),
+        pt(-2.2, -1.0),
+    ];
+
+    if pinned {
+        painter.add(Shape::convex_polygon(
+            vec![pt(-2.8, -5.2), pt(2.8, -5.2), pt(2.2, -1.0), pt(-2.2, -1.0)],
+            color,
+            Stroke::NONE,
+        ));
+        painter.add(Shape::convex_polygon(
+            vec![pt(-2.2, -1.0), pt(2.2, -1.0), pt(4.2, 1.0), pt(-4.2, 1.0)],
+            color,
+            Stroke::NONE,
+        ));
+    } else {
+        painter.add(Shape::closed_line(body, stroke));
+    }
+
+    // Needle stem
+    painter.line_segment([pt(0.0, 1.0), pt(0.0, 5.6)], Stroke::new(1.5, color));
+}
+
+/// Draws the classic 4-bar ascending RDP connection-quality signal indicator.
+pub fn draw_signal_bars_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    active_bars: u8,
+    active_color: Color32,
+    muted_color: Color32,
+) {
+    let bar_w = 2.2_f32;
+    let gap = 1.6_f32;
+    let total_w = bar_w * 4.0 + gap * 3.0;
+    let start_x = rect.center().x - total_w * 0.5;
+    let baseline_y = rect.center().y + 5.5;
+    let heights = [3.5_f32, 6.0, 8.5, 11.0];
+
+    for (i, &h) in heights.iter().enumerate() {
+        let x = start_x + i as f32 * (bar_w + gap);
+        let r = Rect::from_min_max(
+            Pos2::new(x, baseline_y - h),
+            Pos2::new(x + bar_w, baseline_y),
+        );
+        let col = if (i as u8) < active_bars {
+            active_color
+        } else {
+            muted_color
+        };
+        painter.rect_filled(r, CornerRadius::same(1), col);
+    }
+}
+
+/// Draws a crisp Windows 11 minimize horizontal bar glyph.
+pub fn draw_minimize_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let y = c.y + 0.5;
+    painter.line_segment(
+        [Pos2::new(c.x - 4.5, y), Pos2::new(c.x + 4.5, y)],
+        Stroke::new(1.4, color),
+    );
+}
+
+/// Draws a crisp Windows 11 overlapping twin-window restore-down glyph.
+pub fn draw_restore_window_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, color);
+
+    // Front window square
+    let front = Rect::from_min_max(
+        Pos2::new(c.x - 4.5, c.y - 2.3),
+        Pos2::new(c.x + 2.3, c.y + 4.5),
+    );
+    painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
+
+    // Back top-right window L-frame
+    let back_top_left = Pos2::new(c.x - 2.3, c.y - 4.5);
+    let back_top_right = Pos2::new(c.x + 4.5, c.y - 4.5);
+    let back_bot_right = Pos2::new(c.x + 4.5, c.y + 2.3);
+    painter.line_segment([Pos2::new(back_top_left.x, c.y - 2.3), back_top_left], stroke);
+    painter.line_segment([back_top_left, back_top_right], stroke);
+    painter.line_segment([back_top_right, back_bot_right], stroke);
+    painter.line_segment([back_bot_right, Pos2::new(c.x + 2.3, back_bot_right.y)], stroke);
+}
+
+/// Draws a crisp four-corner fullscreen expand glyph.
+pub fn draw_fullscreen_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = 4.6_f32;
+    let leg = 3.0_f32;
+    let stroke = Stroke::new(1.4, color);
+
+    // Top-left
+    painter.line_segment([Pos2::new(c.x - r, c.y - r + leg), Pos2::new(c.x - r, c.y - r)], stroke);
+    painter.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x - r + leg, c.y - r)], stroke);
+    // Top-right
+    painter.line_segment([Pos2::new(c.x + r - leg, c.y - r), Pos2::new(c.x + r, c.y - r)], stroke);
+    painter.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x + r, c.y - r + leg)], stroke);
+    // Bottom-left
+    painter.line_segment([Pos2::new(c.x - r, c.y + r - leg), Pos2::new(c.x - r, c.y + r)], stroke);
+    painter.line_segment([Pos2::new(c.x - r, c.y + r), Pos2::new(c.x - r + leg, c.y + r)], stroke);
+    // Bottom-right
+    painter.line_segment([Pos2::new(c.x + r - leg, c.y + r), Pos2::new(c.x + r, c.y + r)], stroke);
+    painter.line_segment([Pos2::new(c.x + r, c.y + r), Pos2::new(c.x + r, c.y + r - leg)], stroke);
+}
+
+/// Draws a crisp Windows 11 close (`X`) glyph.
+pub fn draw_close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = 4.2_f32;
+    let stroke = Stroke::new(1.4, color);
+    painter.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], stroke);
+    painter.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], stroke);
+}
+
+/// Draws a crisp viewport-scaling glyph (fit-to-window frame vs geometric 1:1 native pixel indicator).
+pub fn draw_scale_mode_icon(painter: &egui::Painter, rect: Rect, one_to_one: bool, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.35, color);
+    if one_to_one {
+        // Left "1"
+        painter.line_segment([Pos2::new(c.x - 3.6, c.y - 3.6), Pos2::new(c.x - 3.6, c.y + 3.6)], stroke);
+        painter.line_segment([Pos2::new(c.x - 5.0, c.y - 2.2), Pos2::new(c.x - 3.6, c.y - 3.6)], stroke);
+        // Colon ":"
+        painter.circle_filled(Pos2::new(c.x, c.y - 1.8), 1.0, color);
+        painter.circle_filled(Pos2::new(c.x, c.y + 1.8), 1.0, color);
+        // Right "1"
+        painter.line_segment([Pos2::new(c.x + 3.6, c.y - 3.6), Pos2::new(c.x + 3.6, c.y + 3.6)], stroke);
+        painter.line_segment([Pos2::new(c.x + 2.2, c.y - 2.2), Pos2::new(c.x + 3.6, c.y - 3.6)], stroke);
+    } else {
+        // Outer viewport frame + inner fitted screen box
+        let outer = Rect::from_center_size(c, egui::vec2(11.0, 9.0));
+        let inner = Rect::from_center_size(c, egui::vec2(5.2, 4.0));
+        painter.rect_stroke(outer, CornerRadius::same(1), stroke, StrokeKind::Middle);
+        painter.rect_filled(inner, CornerRadius::same(1), color);
+    }
+}

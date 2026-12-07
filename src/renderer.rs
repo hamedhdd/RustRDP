@@ -268,6 +268,90 @@ impl SharedFramebuffer {
         Some([dx0, dy0, dx1 - dx0, dy1 - dy0])
     }
 
+    /// Restores a specific physical destination rectangle `[cx, cy, cw, ch]` from the current
+    /// framebuffer without consuming pending dirty-rect state. Used by the direct GDI software host
+    /// to cleanly erase floating connection bars, tooltips, and popovers before compositing overlays.
+    pub fn restore_dst_region_xrgb(
+        &self,
+        dst: &mut [u32],
+        dst_stride: usize,
+        dst_height: usize,
+        target: [usize; 4],
+        clip_dst: [usize; 4],
+    ) {
+        let [cx, cy, cw, ch] = clip_dst;
+        let rx0 = cx.min(dst_stride);
+        let ry0 = cy.min(dst_height);
+        let rx1 = (cx + cw).min(dst_stride);
+        let ry1 = (cy + ch).min(dst_height);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+
+        // First clear letterbox margins within clip_dst to black so overlays outside target never ghost
+        for dy in ry0..ry1 {
+            let row_start = dy * dst_stride;
+            dst[row_start + rx0..row_start + rx1].fill(0x0000_0000);
+        }
+
+        let state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let src_w = usize::from(state.width);
+        let src_h = usize::from(state.height);
+        let [tx, ty, tw, th] = target;
+        if src_w == 0 || src_h == 0 || tw == 0 || th == 0 || state.rgba.len() < src_w * src_h * 4 {
+            return;
+        }
+
+        let dx0 = rx0.max(tx);
+        let dy0 = ry0.max(ty);
+        let dx1 = rx1.min(tx + tw);
+        let dy1 = ry1.min(ty + th);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            return;
+        }
+
+        if tw == src_w && th == src_h {
+            let copy_w = dx1 - dx0;
+            let src_x0 = dx0 - tx;
+            for dy in dy0..dy1 {
+                let sy = dy - ty;
+                let src_row_start = (sy * src_w + src_x0) * 4;
+                let src_row = &state.rgba[src_row_start..src_row_start + copy_w * 4];
+                let dst_row_start = dy * dst_stride + dx0;
+                let dst_row = &mut dst[dst_row_start..dst_row_start + copy_w];
+                for (dst_px, src_px) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst_px = ((src_px[0] as u32) << 16)
+                        | ((src_px[1] as u32) << 8)
+                        | (src_px[2] as u32);
+                }
+            }
+            return;
+        }
+
+        let step_x = ((src_w as u64) << 16) / (tw as u64);
+        let step_y = ((src_h as u64) << 16) / (th as u64);
+        let x_start_fp = ((dx0 - tx) as u64) * step_x;
+
+        for dy in dy0..dy1 {
+            let sy = ((((dy - ty) as u64) * step_y) >> 16).min((src_h - 1) as u64) as usize;
+            let src_row_base = sy * src_w * 4;
+            let dst_row_start = dy * dst_stride + dx0;
+            let dst_row = &mut dst[dst_row_start..dst_row_start + (dx1 - dx0)];
+            let mut sx_fp = x_start_fp;
+            for dst_px in dst_row.iter_mut() {
+                let sx = (sx_fp >> 16).min((src_w - 1) as u64) as usize;
+                let off = src_row_base + sx * 4;
+                *dst_px = ((state.rgba[off] as u32) << 16)
+                    | ((state.rgba[off + 1] as u32) << 8)
+                    | (state.rgba[off + 2] as u32);
+                sx_fp += step_x;
+            }
+        }
+    }
+
     /// Consumes the latest pending update into `scratch` (reusing its allocation)
     /// so the GPU texture upload runs with zero per-frame allocations.
     pub fn take_pending_upload(&self, scratch: &mut Vec<u8>) -> PendingGpuUpload {
@@ -479,5 +563,27 @@ mod tests {
             .expect("partial blit");
         assert_eq!(dmg2, [5, 3, 2, 2]);
         assert_eq!(dst[(2 + 1) * 16 + (4 + 1)], 0x00AA_BBCC);
+    }
+
+    #[test]
+    fn restore_dst_region_repaints_overlay_strip_without_consuming_dirty_state() {
+        let fb = SharedFramebuffer::new();
+        let mut frame = vec![0u8; 8 * 8 * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        }
+        fb.write_region(8, 8, &frame, None);
+
+        let mut dst = vec![0x00FF_FFFF_u32; 12 * 12];
+        // Restore a 4x4 region overlapping both letterbox margin (0..2) and target (2..4)
+        fb.restore_dst_region_xrgb(&mut dst, 12, 12, [2, 2, 8, 8], [0, 0, 4, 4]);
+        // Letterbox pixels inside clip_dst are cleared to black
+        assert_eq!(dst[0], 0x0000_0000);
+        // Desktop pixels inside target & clip_dst are restored cleanly
+        assert_eq!(dst[2 * 12 + 2], 0x0010_2030);
+        // Pixels outside clip_dst remain untouched
+        assert_eq!(dst[6 * 12 + 6], 0x00FF_FFFF);
+        // Pending dirty flag was NOT consumed
+        assert!(fb.has_pending_update());
     }
 }

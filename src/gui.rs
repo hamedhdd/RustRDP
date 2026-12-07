@@ -376,7 +376,7 @@ impl RdpClientApp {
                     Err(e) => {
                         let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
                         event_ctx.request_repaint_of(child_viewport_id);
-                        event_ctx.request_repaint();
+                        event_ctx.request_repaint_of(egui::ViewportId::ROOT);
                         return;
                     }
                 };
@@ -392,9 +392,11 @@ impl RdpClientApp {
                         true,
                     )
                     .await?;
-                    let _ = inner_event_tx.send(SessionEvent::Connected);
+                    let _ = inner_event_tx.send(SessionEvent::Connected {
+                        rtt_ms: connected.connect_rtt_ms,
+                    });
                     inner_event_ctx.request_repaint_of(child_viewport_id);
-                    inner_event_ctx.request_repaint();
+                    inner_event_ctx.request_repaint_of(egui::ViewportId::ROOT);
 
                     let notify_redraw: Box<dyn Fn() + Send> = Box::new(move || {
                         if repaint_ctx.embed_viewports() {
@@ -431,7 +433,7 @@ impl RdpClientApp {
                     }
                 }
                 event_ctx.request_repaint_of(child_viewport_id);
-                event_ctx.request_repaint();
+                event_ctx.request_repaint_of(egui::ViewportId::ROOT);
             })?;
         Ok(())
     }
@@ -1184,8 +1186,26 @@ impl RdpClientApp {
                     }
                 }
                 CardAction::DisconnectSession(profile_id) => {
-                    self.sessions
-                        .retain(|s| s.lock().is_ok_and(|g| g.profile_id != profile_id));
+                    let embedded = ctx.embed_viewports();
+                    self.sessions.retain(|s| {
+                        let Ok(mut g) = s.lock() else {
+                            return false;
+                        };
+                        if g.profile_id == profile_id {
+                            g.request_disconnect();
+                            if embedded {
+                                g.exit_fullscreen_if_needed(ctx);
+                            } else {
+                                ctx.send_viewport_cmd_to(
+                                    g.viewport_id,
+                                    egui::ViewportCommand::Close,
+                                );
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 CardAction::ToggleFavorite(id) => {
                     if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
@@ -2096,23 +2116,29 @@ impl RdpClientApp {
                     (g.viewport_id, g.build_viewport_builder(ppp), prior)
                 };
 
-                if prior_outcome != SessionViewportOutcome::KeepOpen {
-                    prior_outcome
+                if prior_outcome == SessionViewportOutcome::Close {
+                    SessionViewportOutcome::Close
                 } else {
-                    let child_arc = Arc::clone(&session_arc);
+                    let deferred_arc = Arc::clone(&session_arc);
                     let parent_ctx = ctx.clone();
                     ctx.show_viewport_deferred(viewport_id, builder, move |child_ctx, _class| {
-                        let mut g = match child_arc.lock() {
+                        let mut g = match deferred_arc.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
                         let res = g.render_deferred_contents(child_ctx);
                         if res != SessionViewportOutcome::KeepOpen {
+                            if res == SessionViewportOutcome::Close {
+                                g.request_disconnect();
+                                child_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                             g.pending_outcome = res;
-                            parent_ctx.request_repaint();
+                            // Explicitly wake ViewportId::ROOT because `request_repaint()` inside
+                            // a deferred viewport callback only repaints the child viewport!
+                            parent_ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                     });
-                    SessionViewportOutcome::KeepOpen
+                    prior_outcome
                 }
             };
 
@@ -2120,12 +2146,19 @@ impl RdpClientApp {
                 SessionViewportOutcome::KeepOpen => {
                     still_open.push(session_arc);
                 }
-                SessionViewportOutcome::Close => {}
+                SessionViewportOutcome::Close => {
+                    if let Ok(g) = session_arc.lock() {
+                        g.request_disconnect();
+                        if !embedded_mode {
+                            ctx.send_viewport_cmd_to(g.viewport_id, egui::ViewportCommand::Close);
+                        }
+                    }
+                }
                 SessionViewportOutcome::TrustCertificate(fp) => {
-                    let profile_id = session_arc
+                    let (profile_id, viewport_id) = session_arc
                         .lock()
-                        .map(|g| g.profile_id.clone())
-                        .unwrap_or_default();
+                        .map(|g| (g.profile_id.clone(), g.viewport_id))
+                        .unwrap_or_else(|_| (String::new(), egui::ViewportId::ROOT));
                     if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == profile_id) {
                         p.trusted_cert_fingerprint = Some(fp.clone());
                         storage::save_profiles(&self.store);
@@ -2139,13 +2172,16 @@ impl RdpClientApp {
                             ));
                         }
                     }
+                    if !embedded_mode {
+                        ctx.request_repaint_of(viewport_id);
+                    }
                     still_open.push(session_arc);
                 }
                 SessionViewportOutcome::ReconnectNow => {
-                    let profile_id = session_arc
+                    let (profile_id, viewport_id) = session_arc
                         .lock()
-                        .map(|g| g.profile_id.clone())
-                        .unwrap_or_default();
+                        .map(|g| (g.profile_id.clone(), g.viewport_id))
+                        .unwrap_or_else(|_| (String::new(), egui::ViewportId::ROOT));
                     let trusted_fp = self
                         .store
                         .profiles
@@ -2159,6 +2195,9 @@ impl RdpClientApp {
                             g.status =
                                 SessionWindowStatus::Failed(format!("Reconnect failed: {e}"));
                         }
+                    }
+                    if !embedded_mode {
+                        ctx.request_repaint_of(viewport_id);
                     }
                     still_open.push(session_arc);
                 }

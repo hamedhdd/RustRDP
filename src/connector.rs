@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use ironrdp::cliprdr::backend::CliprdrBackendFactory;
 use ironrdp::cliprdr::Cliprdr;
@@ -27,6 +28,8 @@ use crate::tls::{fingerprint_matches, upgrade_to_tls, RdpTlsStream};
 pub struct ConnectedSession {
     pub framed: TokioFramed<RdpTlsStream>,
     pub result: ConnectionResult,
+    /// Measured TCP handshake round-trip time in milliseconds.
+    pub connect_rtt_ms: u32,
 }
 
 /// Builds the IronRDP `Config` from validated `RdpConfig`.
@@ -104,7 +107,12 @@ pub async fn connect_rdp(
     let addr = cfg.socket_addr();
     info!(%addr, "connecting TCP socket to RDP server");
 
+    let connect_started = Instant::now();
     let tcp_stream = TcpStream::connect(&addr).await?;
+    let connect_rtt_ms = connect_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u32::MAX)) as u32;
     tcp_stream.set_nodelay(true)?;
     let client_addr = tcp_stream.local_addr()?;
 
@@ -207,5 +215,6 @@ pub async fn connect_rdp(
     Ok(ConnectedSession {
         framed: tls_framed,
         result: connection_result,
+        connect_rtt_ms,
     })
 }

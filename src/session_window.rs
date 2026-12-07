@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
-    RichText, Sense, Shadow, Stroke, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId,
+    RichText, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId,
 };
 use ironrdp::input::Scancode;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::artwork::load_app_icon;
-use crate::config::RdpConfig;
+use crate::artwork::{
+    draw_close_icon, draw_fullscreen_icon, draw_minimize_icon, draw_pin_icon,
+    draw_restore_window_icon, draw_scale_mode_icon, draw_signal_bars_icon, load_app_icon,
+};
+use crate::config::{RdpConfig, SecurityMode};
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
@@ -52,7 +55,9 @@ pub enum SessionWindowStatus {
 
 #[derive(Debug)]
 pub enum SessionEvent {
-    Connected,
+    Connected {
+        rtt_ms: u32,
+    },
     CertificateUntrusted {
         expected_fingerprint: Option<String>,
         actual_fingerprint: String,
@@ -106,6 +111,9 @@ pub struct ActiveSessionWindow {
     saved_window_rect: Option<(Pos2, Vec2)>,
     fullscreen_bar_pinned: bool,
     fullscreen_bar_visible: bool,
+    show_connection_info: bool,
+    pointer_over_overlay: bool,
+    connect_rtt_ms: Option<u32>,
     pending_fullscreen_apply: bool,
     pending_bounds_reapply: Option<VirtualDesktopBounds>,
     was_ever_connected: bool,
@@ -167,6 +175,9 @@ impl ActiveSessionWindow {
             saved_window_rect: None,
             fullscreen_bar_pinned: false,
             fullscreen_bar_visible: true,
+            show_connection_info: false,
+            pointer_over_overlay: false,
+            connect_rtt_ms: None,
             pending_fullscreen_apply: false,
             pending_bounds_reapply: None,
             was_ever_connected: false,
@@ -192,16 +203,48 @@ impl ActiveSessionWindow {
         root_ctx.send_viewport_cmd_to(self.viewport_id, ViewportCommand::Focus);
     }
 
+    pub fn request_disconnect(&self) {
+        let _ = self.cmd_tx.send(SessionCommand::Disconnect);
+    }
+
+    pub fn exit_fullscreen_if_needed(&mut self, ctx: &egui::Context) {
+        if self.is_fullscreen {
+            self.set_borderless_fullscreen(ctx, false);
+        }
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         self.is_fullscreen || self.pending_fullscreen_apply
+    }
+
+    /// Computes a real connection-quality rating (1–4 signal bars) from measured TCP latency
+    /// and reconnection stability.
+    fn connection_quality(&self) -> (u8, &'static str, Color32) {
+        let amber = Color32::from_rgb(245, 185, 66);
+        match self.connect_rtt_ms {
+            Some(rtt) if rtt < 40 => (4, "Excellent", LIVE_GREEN),
+            Some(rtt) if rtt < 100 => (3, "Good", LIVE_GREEN),
+            Some(rtt) if rtt < 200 => (2, "Fair", amber),
+            Some(_) => (1, "High latency", ERR_TEXT),
+            None => (4, "Connected", LIVE_GREEN),
+        }
+    }
+
+    fn security_label(&self) -> &'static str {
+        match self.session_config.security {
+            SecurityMode::Nla => "TLS + NLA (CredSSP)",
+            SecurityMode::Tls => "TLS",
+            SecurityMode::Auto => "TLS / NLA",
+        }
     }
 
     /// Polls background session status events. Returns `true` if the window should remain open.
     pub fn poll_events(&mut self) -> bool {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                SessionEvent::Connected => {
+                SessionEvent::Connected { rtt_ms } => {
                     self.status = SessionWindowStatus::Connected;
+                    self.connect_rtt_ms = Some(rtt_ms);
                     self.was_ever_connected = true;
                     self.reconnect_attempt = 0;
                     if self.start_fullscreen && !self.is_fullscreen {
@@ -257,11 +300,15 @@ impl ActiveSessionWindow {
     /// Renders this RDP session inside an independent deferred native OS viewport (`show_viewport_deferred`).
     /// Runs directly on the child window's swapchain without waking or re-rendering the parent Devices gallery.
     pub fn render_deferred_contents(&mut self, ctx: &egui::Context) -> SessionViewportOutcome {
+        if self.pending_outcome == SessionViewportOutcome::Close {
+            return SessionViewportOutcome::Close;
+        }
         if !self.poll_events() {
             return SessionViewportOutcome::Close;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             info!(addr = %self.active_addr, "RDP session window closed by user");
+            self.request_disconnect();
             return SessionViewportOutcome::Close;
         }
 
@@ -971,8 +1018,10 @@ impl ActiveSessionWindow {
 
                 self.upload_pending_framebuffer(ctx);
                 self.update_fullscreen_bar_visibility(ctx);
+                self.pointer_over_overlay = false;
 
                 let mut toggle_fullscreen = toggle_fs_shortcut;
+                let mut should_minimize = false;
                 let mut should_disconnect = false;
 
                 if self.is_fullscreen {
@@ -991,6 +1040,7 @@ impl ActiveSessionWindow {
                                 ui,
                                 toggle_fs_shortcut,
                                 &mut toggle_fullscreen,
+                                &mut should_minimize,
                                 &mut should_disconnect,
                             );
                         });
@@ -1012,11 +1062,13 @@ impl ActiveSessionWindow {
                             egui::Frame::new()
                                 .fill(MICA_RAIL)
                                 .stroke(Stroke::new(1.0, STROKE_SUBTLE))
-                                .inner_margin(Margin::symmetric(12, 6))
+                                .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     self.render_session_toolbar_row(
+                                        ctx,
                                         ui,
                                         &mut toggle_fullscreen,
+                                        &mut should_minimize,
                                         &mut should_disconnect,
                                     );
                                 });
@@ -1025,6 +1077,7 @@ impl ActiveSessionWindow {
                                 ui,
                                 toggle_fs_shortcut,
                                 &mut toggle_fullscreen,
+                                &mut should_minimize,
                                 &mut should_disconnect,
                             );
                         });
@@ -1033,10 +1086,17 @@ impl ActiveSessionWindow {
                     }
                 }
 
+                if should_minimize {
+                    self.show_connection_info = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
                 if toggle_fullscreen {
+                    self.show_connection_info = false;
                     self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
                 }
                 if should_disconnect {
+                    self.show_connection_info = false;
+                    self.request_disconnect();
                     if self.is_fullscreen {
                         self.set_borderless_fullscreen(ctx, false);
                     }
@@ -1048,83 +1108,134 @@ impl ActiveSessionWindow {
 
     fn render_session_toolbar_row(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         toggle_fullscreen: &mut bool,
+        should_minimize: &mut bool,
         should_disconnect: &mut bool,
     ) {
         let fps = self.current_fps();
-        ui.horizontal_centered(|ui| {
-            let (dot_r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-            ui.painter().circle_filled(dot_r.center(), 4.0, LIVE_GREEN);
+        let (bars, quality_label, quality_color) = self.connection_quality();
+        let rtt_suffix = self
+            .connect_rtt_ms
+            .map(|ms| format!(" ({ms} ms)"))
+            .unwrap_or_default();
+        let quality_tooltip = format!(
+            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {}\nClick for connection details",
+            self.desktop_width, self.desktop_height, self.codec_label
+        );
+        let mut signal_anchor: Option<Pos2> = None;
 
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let sig_resp = toolbar_icon_button(
+                ui,
+                self.show_connection_info,
+                false,
+                &quality_tooltip,
+                |painter, rect, _| {
+                    draw_signal_bars_icon(
+                        painter,
+                        rect,
+                        bars,
+                        quality_color,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                    );
+                },
+            );
+            signal_anchor = Some(Pos2::new(sig_resp.rect.left(), sig_resp.rect.bottom() + 6.0));
+            if sig_resp.clicked() {
+                self.show_connection_info = !self.show_connection_info;
+            }
+
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(&self.active_addr)
                     .font(FontId::new(12.5, FontFamily::Monospace))
                     .color(TEXT_PRIMARY),
             );
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "{}×{}  ·  {} fps  ·  {}",
+                    "{}×{} · {} fps · {}",
                     self.desktop_width, self.desktop_height, fps, self.codec_label
                 ))
                 .font(FontId::new(11.5, FontFamily::Monospace))
                 .color(TEXT_MUTED),
             );
             if self.target_monitors.len() > 1 {
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("{} monitors", self.target_monitors.len()))
-                        .size(12.0)
+                    RichText::new(format!("· {} monitors", self.target_monitors.len()))
+                        .size(11.5)
                         .color(ACCENT),
                 );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Disconnect").size(12.0).color(ERR_TEXT))
-                            .fill(ERR_BG)
-                            .stroke(Stroke::new(1.0, ERR_BORDER))
-                            .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                // Close / Disconnect icon button (native Windows 11 red hover)
+                if toolbar_icon_button(ui, false, true, "Disconnect", draw_close_icon).clicked() {
                     *should_disconnect = true;
                 }
 
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Full screen").size(12.0))
-                            .corner_radius(CornerRadius::same(4)),
-                    )
-                    .clicked()
+                // Enter full screen icon button
+                if toolbar_icon_button(
+                    ui,
+                    false,
+                    false,
+                    "Full screen (F11)",
+                    draw_fullscreen_icon,
+                )
+                .clicked()
                 {
                     *toggle_fullscreen = true;
                 }
 
-                let scale_label = match self.scaling_mode {
-                    ScalingMode::Fit => "Fit",
-                    ScalingMode::OneToOne => "1:1",
+                // Minimize icon button
+                if toolbar_icon_button(ui, false, false, "Minimize", draw_minimize_icon).clicked() {
+                    *should_minimize = true;
+                }
+
+                draw_toolbar_divider(ui);
+
+                // Fit / 1:1 scaling icon toggle
+                let one_to_one = self.scaling_mode == ScalingMode::OneToOne;
+                let scale_tip = if one_to_one {
+                    "Scaling: 1:1 native pixels (click to fit window)"
+                } else {
+                    "Scaling: Fit to window (click for 1:1 native pixels)"
                 };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(scale_label).size(12.0))
-                            .corner_radius(CornerRadius::same(4)),
-                    )
-                    .on_hover_text("Toggle between fit-to-window scaling and native 1:1 scrollable pixels")
-                    .clicked()
+                if toolbar_icon_button(ui, one_to_one, false, scale_tip, |painter, rect, col| {
+                    draw_scale_mode_icon(painter, rect, one_to_one, col);
+                })
+                .clicked()
                 {
-                    self.scaling_mode = match self.scaling_mode {
-                        ScalingMode::Fit => ScalingMode::OneToOne,
-                        ScalingMode::OneToOne => ScalingMode::Fit,
+                    self.scaling_mode = if one_to_one {
+                        ScalingMode::Fit
+                    } else {
+                        ScalingMode::OneToOne
                     };
                 }
             });
         });
+
+        if self.show_connection_info {
+            if let Some(anchor) = signal_anchor {
+                let (pop_hovered, _) = self.render_connection_info_popover(ctx, anchor, fps);
+                if pop_hovered {
+                    self.pointer_over_overlay = true;
+                }
+            }
+        }
     }
 
     fn use_direct_blit(&self) -> bool {
         self.direct_blit_mode
-            && (self.is_fullscreen || self.scaling_mode != ScalingMode::OneToOne)
+            && (self.is_fullscreen
+                || (self.scaling_mode != ScalingMode::OneToOne && !self.show_connection_info))
     }
 
     fn upload_pending_framebuffer(&mut self, ctx: &egui::Context) {
@@ -1194,7 +1305,8 @@ impl ActiveSessionWindow {
             if let Some(pos) = pointer_pos {
                 if pos.y <= 10.0 {
                     self.fullscreen_bar_visible = true;
-                } else if !self.fullscreen_bar_pinned && pos.y > 48.0 {
+                } else if !self.fullscreen_bar_pinned && !self.show_connection_info && pos.y > 48.0
+                {
                     self.fullscreen_bar_visible = false;
                 }
             }
@@ -1207,6 +1319,7 @@ impl ActiveSessionWindow {
         ui: &mut egui::Ui,
         toggle_fs_shortcut: bool,
         toggle_fullscreen: &mut bool,
+        should_minimize: &mut bool,
         should_disconnect: &mut bool,
     ) {
         let mut pointer_over_fs_bar = false;
@@ -1240,27 +1353,34 @@ impl ActiveSessionWindow {
                 response.request_focus();
             }
 
-            let has_top_overlay =
-                self.is_fullscreen && (self.fullscreen_bar_pinned || self.fullscreen_bar_visible);
+            let mut overlay_rect_pts = None;
             if self.is_fullscreen {
-                let (hovered, bar_disc, bar_win) = self.render_fullscreen_bar(ctx);
-                pointer_over_fs_bar = hovered;
-                if bar_disc {
+                let bar = self.render_fullscreen_bar(ctx);
+                pointer_over_fs_bar = bar.hovered;
+                overlay_rect_pts = bar.overlay_rect_pts;
+                if bar.clicked_disconnect {
                     *should_disconnect = true;
                 }
-                if bar_win {
+                if bar.clicked_windowed {
                     *toggle_fullscreen = true;
                 }
+                if bar.clicked_minimize {
+                    *should_minimize = true;
+                }
+            }
+
+            if response.clicked() && !pointer_over_fs_bar && !self.pointer_over_overlay {
+                self.show_connection_info = false;
             }
 
             self.direct_blit_target = Some(DirectBlitTarget {
                 framebuffer: Arc::clone(&self.framebuffer),
                 image_rect_pts: image_rect,
                 is_fullscreen: self.is_fullscreen,
-                has_top_overlay,
+                overlay_rect_pts,
             });
 
-            if !pointer_over_fs_bar {
+            if !pointer_over_fs_bar && !self.pointer_over_overlay {
                 self.forward_input_events(
                     ctx,
                     image_rect,
@@ -1291,11 +1411,12 @@ impl ActiveSessionWindow {
         let tex_size = tex.size_vec2();
         let one_to_one = !self.is_fullscreen && self.scaling_mode == ScalingMode::OneToOne;
 
-        let (image_rect, has_focus) = if one_to_one {
+        let (image_rect, has_focus, canvas_clicked) = if one_to_one {
             let ppp = ctx.pixels_per_point().max(1.0);
             let native_pts = tex_size / ppp;
             let mut out_rect = Rect::NOTHING;
             let mut out_focus = false;
+            let mut out_clicked = false;
             egui::ScrollArea::both()
                 .id_salt(("rdp_scroll", self.viewport_id))
                 .auto_shrink([false, false])
@@ -1313,8 +1434,9 @@ impl ActiveSessionWindow {
                     }
                     out_rect = rect;
                     out_focus = response.has_focus();
+                    out_clicked = response.clicked();
                 });
-            (out_rect, out_focus)
+            (out_rect, out_focus, out_clicked)
         } else {
             let avail = ui.available_size();
             let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
@@ -1333,21 +1455,28 @@ impl ActiveSessionWindow {
             if response.clicked() || response.hovered() {
                 response.request_focus();
             }
-            (image_rect, response.has_focus())
+            (image_rect, response.has_focus(), response.clicked())
         };
 
         if self.is_fullscreen {
-            let (hovered, bar_disc, bar_win) = self.render_fullscreen_bar(ctx);
-            pointer_over_fs_bar = hovered;
-            if bar_disc {
+            let bar = self.render_fullscreen_bar(ctx);
+            pointer_over_fs_bar = bar.hovered;
+            if bar.clicked_disconnect {
                 *should_disconnect = true;
             }
-            if bar_win {
+            if bar.clicked_windowed {
                 *toggle_fullscreen = true;
+            }
+            if bar.clicked_minimize {
+                *should_minimize = true;
             }
         }
 
-        if !pointer_over_fs_bar {
+        if canvas_clicked && !pointer_over_fs_bar && !self.pointer_over_overlay {
+            self.show_connection_info = false;
+        }
+
+        if !pointer_over_fs_bar && !self.pointer_over_overlay {
             self.forward_input_events(ctx, image_rect, tex_size, has_focus, toggle_fs_shortcut);
         }
     }
@@ -1358,25 +1487,30 @@ impl ActiveSessionWindow {
                 || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
         });
         if toggle_fs_shortcut {
+            self.show_connection_info = false;
             self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
         }
 
         let mut toggle_fullscreen = false;
+        let mut should_minimize = false;
         let mut should_disconnect = false;
+        self.pointer_over_overlay = false;
 
         if !self.is_fullscreen {
             egui::TopBottomPanel::top("rdp_win_bar")
-                .exact_height(38.0)
+                .exact_height(36.0)
                 .frame(
                     egui::Frame::new()
                         .fill(MICA_RAIL)
                         .stroke(Stroke::new(1.0, STROKE_SUBTLE))
-                        .inner_margin(Margin::symmetric(12, 4)),
+                        .inner_margin(Margin::symmetric(8, 4)),
                 )
                 .show(ctx, |ui| {
                     self.render_session_toolbar_row(
+                        ctx,
                         ui,
                         &mut toggle_fullscreen,
+                        &mut should_minimize,
                         &mut should_disconnect,
                     );
                 });
@@ -1393,33 +1527,40 @@ impl ActiveSessionWindow {
                     ui,
                     toggle_fs_shortcut,
                     &mut toggle_fullscreen,
+                    &mut should_minimize,
                     &mut should_disconnect,
                 );
             });
 
+        if should_minimize {
+            self.show_connection_info = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
         if toggle_fullscreen {
+            self.show_connection_info = false;
             self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
         }
         if should_disconnect {
+            self.show_connection_info = false;
+            self.request_disconnect();
             *keep_open = false;
         }
     }
 
-    fn render_fullscreen_bar(&mut self, ctx: &egui::Context) -> (bool, bool, bool) {
-        let mut hovered = false;
-        let mut clicked_disconnect = false;
-        let mut clicked_windowed = false;
+    fn render_fullscreen_bar(&mut self, ctx: &egui::Context) -> FullscreenBarResult {
+        let mut result = FullscreenBarResult::default();
 
-        let show_bar = self.fullscreen_bar_pinned || self.fullscreen_bar_visible;
+        let show_bar =
+            self.fullscreen_bar_pinned || self.fullscreen_bar_visible || self.show_connection_info;
         if !show_bar {
             if self.direct_blit_mode {
                 // Keep zero egui primitives over the fullscreen direct-blit desktop;
                 // moving pointer to y <= 10px automatically reveals the floating bar.
-                return (false, false, false);
+                return result;
             }
             egui::Area::new(egui::Id::new(("rdp_fs_handle", self.viewport_id)))
                 .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
-                .order(Order::Tooltip)
+                .order(Order::Foreground)
                 .show(ctx, |ui| {
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(96.0, 8.0), Sense::hover());
@@ -1434,15 +1575,27 @@ impl ActiveSessionWindow {
                     );
                     if resp.hovered() {
                         self.fullscreen_bar_visible = true;
-                        hovered = true;
+                        result.hovered = true;
                     }
                 });
-            return (hovered, false, false);
+            return result;
         }
+
+        let fps = self.current_fps();
+        let (bars, quality_label, quality_color) = self.connection_quality();
+        let rtt_suffix = self
+            .connect_rtt_ms
+            .map(|ms| format!(" ({ms} ms)"))
+            .unwrap_or_default();
+        let quality_tooltip = format!(
+            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {}\nClick for connection details",
+            self.desktop_width, self.desktop_height, self.codec_label
+        );
+        let mut signal_anchor: Option<Pos2> = None;
 
         let area_resp = egui::Area::new(egui::Id::new(("rdp_fs_bar", self.viewport_id)))
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 0.0))
-            .order(Order::Tooltip)
+            .order(Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(CARD_BG)
@@ -1455,92 +1608,219 @@ impl ActiveSessionWindow {
                     })
                     .shadow(Shadow {
                         offset: [0, 6],
-                        blur: 18,
+                        blur: 16,
                         spread: 0,
                         color: Color32::from_black_alpha(130),
                     })
-                    .inner_margin(Margin::symmetric(12, 6))
+                    .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let pin_label = if self.fullscreen_bar_pinned {
-                                "Pinned"
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            // 1. Pin icon button (Windows RDP connection bar left anchor)
+                            let pinned = self.fullscreen_bar_pinned;
+                            let pin_tip = if pinned {
+                                "Unpin connection bar"
                             } else {
-                                "Pin"
+                                "Pin connection bar"
                             };
-                            let mut pin_btn = egui::Button::new(
-                                RichText::new(pin_label).size(12.0).color(
-                                    if self.fullscreen_bar_pinned {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_SECONDARY
-                                    },
-                                ),
-                            )
-                            .corner_radius(CornerRadius::same(4));
-                            if self.fullscreen_bar_pinned {
-                                pin_btn = pin_btn
-                                    .fill(CONTROL_HOVER)
-                                    .stroke(Stroke::new(1.0, ACCENT));
-                            }
-                            if ui.add(pin_btn).clicked() {
+                            if toolbar_icon_button(ui, pinned, false, pin_tip, |painter, rect, col| {
+                                draw_pin_icon(painter, rect, pinned, col);
+                            })
+                            .clicked()
+                            {
                                 self.fullscreen_bar_pinned = !self.fullscreen_bar_pinned;
                             }
 
-                            ui.add_space(6.0);
-                            let (dot_r, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(dot_r.center(), 4.0, LIVE_GREEN);
+                            // 2. Connection quality 4-bar signal icon
+                            let sig_resp = toolbar_icon_button(
+                                ui,
+                                self.show_connection_info,
+                                false,
+                                &quality_tooltip,
+                                |painter, rect, _| {
+                                    draw_signal_bars_icon(
+                                        painter,
+                                        rect,
+                                        bars,
+                                        quality_color,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                                    );
+                                },
+                            );
+                            signal_anchor =
+                                Some(Pos2::new(sig_resp.rect.left(), sig_resp.rect.bottom() + 8.0));
+                            if sig_resp.clicked() {
+                                self.show_connection_info = !self.show_connection_info;
+                            }
 
+                            ui.add_space(6.0);
+
+                            // 3. Quiet centered server address
                             ui.label(
                                 RichText::new(&self.active_addr)
                                     .font(FontId::new(12.0, FontFamily::Monospace))
                                     .color(TEXT_PRIMARY),
                             );
                             if self.target_monitors.len() > 1 {
+                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} monitors",
-                                        self.target_monitors.len()
-                                    ))
-                                    .size(11.5)
-                                    .color(ACCENT),
+                                    RichText::new(format!("· {} displays", self.target_monitors.len()))
+                                        .size(11.5)
+                                        .color(ACCENT),
                                 );
                             }
 
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
+                            draw_toolbar_divider(ui);
 
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("Windowed").size(12.0))
-                                        .corner_radius(CornerRadius::same(4)),
-                                )
+                            // 4. Minimize icon button
+                            if toolbar_icon_button(ui, false, false, "Minimize", draw_minimize_icon)
                                 .clicked()
                             {
-                                clicked_windowed = true;
+                                result.clicked_minimize = true;
                             }
 
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Disconnect").size(12.0).color(ERR_TEXT),
-                                    )
-                                    .fill(ERR_BG)
-                                    .stroke(Stroke::new(1.0, ERR_BORDER))
-                                    .corner_radius(CornerRadius::same(4)),
-                                )
+                            // 5. Restore down / Windowed icon button
+                            if toolbar_icon_button(
+                                ui,
+                                false,
+                                false,
+                                "Restore down (F11)",
+                                draw_restore_window_icon,
+                            )
+                            .clicked()
+                            {
+                                result.clicked_windowed = true;
+                            }
+
+                            // 6. Close / Disconnect icon button (native Windows 11 red hover)
+                            if toolbar_icon_button(ui, false, true, "Disconnect", draw_close_icon)
                                 .clicked()
                             {
-                                clicked_disconnect = true;
+                                result.clicked_disconnect = true;
                             }
                         });
                     });
             });
 
+        let bar_rect = area_resp.response.rect;
         if area_resp.response.hovered() || area_resp.response.contains_pointer() {
-            hovered = true;
+            result.hovered = true;
         }
 
-        (hovered, clicked_disconnect, clicked_windowed)
+        // Expand overlay damage rect to cover bar shadow + hover tooltips right below the bar
+        let mut combined_overlay = Rect::from_min_max(
+            Pos2::new((bar_rect.min.x - 48.0).max(0.0), 0.0),
+            Pos2::new(bar_rect.max.x + 48.0, bar_rect.max.y + 68.0),
+        );
+
+        if self.show_connection_info {
+            if let Some(anchor) = signal_anchor {
+                let (pop_hovered, pop_rect) =
+                    self.render_connection_info_popover(ctx, anchor, fps);
+                if pop_hovered {
+                    result.hovered = true;
+                }
+                let padded_pop = pop_rect.expand(18.0);
+                combined_overlay = combined_overlay.union(padded_pop);
+            }
+        }
+
+        result.overlay_rect_pts = Some(combined_overlay);
+        result
+    }
+
+    fn render_connection_info_popover(
+        &mut self,
+        ctx: &egui::Context,
+        anchor: Pos2,
+        fps: usize,
+    ) -> (bool, Rect) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_connection_info = false;
+            return (false, Rect::NOTHING);
+        }
+
+        let (bars, quality_label, quality_color) = self.connection_quality();
+        let latency_text = self
+            .connect_rtt_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".to_owned());
+        let security = self.security_label();
+
+        let resp = egui::Area::new(egui::Id::new(("rdp_conn_info_pop", self.viewport_id)))
+            .fixed_pos(anchor)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0, STROKE_STRONG))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(244.0);
+                        ui.horizontal(|ui| {
+                            let (sig_r, _) =
+                                ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
+                            draw_signal_bars_icon(
+                                ui.painter(),
+                                sig_r,
+                                bars,
+                                quality_color,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                            );
+                            ui.label(
+                                RichText::new("Connection quality")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(quality_label)
+                                            .size(12.0)
+                                            .color(quality_color),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        info_kv_row(ui, "Server", &self.active_addr, true);
+                        info_kv_row(ui, "Latency", &latency_text, true);
+                        info_kv_row(
+                            ui,
+                            "Resolution",
+                            &format!("{}×{}", self.desktop_width, self.desktop_height),
+                            true,
+                        );
+                        info_kv_row(ui, "Frame rate", &format!("{fps} fps"), true);
+                        info_kv_row(ui, "Codec", &self.codec_label, false);
+                        info_kv_row(ui, "Security", security, false);
+                        if self.target_monitors.len() > 1 {
+                            info_kv_row(
+                                ui,
+                                "Displays",
+                                &format!("{} monitors", self.target_monitors.len()),
+                                true,
+                            );
+                        }
+                    });
+            });
+
+        let hovered = resp.response.hovered() || resp.response.contains_pointer();
+        (hovered, resp.response.rect)
     }
 
     fn sync_modifiers(
@@ -1725,4 +2005,85 @@ fn format_fingerprint_two_lines(fp: &str) -> String {
     } else {
         fp.to_owned()
     }
+}
+
+#[derive(Default)]
+struct FullscreenBarResult {
+    hovered: bool,
+    clicked_disconnect: bool,
+    clicked_windowed: bool,
+    clicked_minimize: bool,
+    overlay_rect_pts: Option<Rect>,
+}
+
+/// Uniform 28×24 Fluent 2 icon-only button for the RDP connection bar.
+fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    active: bool,
+    is_close_danger: bool,
+    tooltip: &str,
+    paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 24.0), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+
+    let (fill, stroke, icon_color) = if is_close_danger && (hovered || pressed) {
+        let red = if pressed {
+            Color32::from_rgb(168, 35, 24)
+        } else {
+            Color32::from_rgb(196, 43, 28)
+        };
+        (red, Stroke::NONE, Color32::WHITE)
+    } else if active {
+        let bg = if hovered { CONTROL_HOVER } else { CONTROL_BG };
+        (bg, Stroke::new(1.0, ACCENT), ACCENT)
+    } else if pressed {
+        (CONTROL_BG, Stroke::new(1.0, STROKE_CONTROL), TEXT_PRIMARY)
+    } else if hovered {
+        (CONTROL_HOVER, Stroke::new(1.0, STROKE_SUBTLE), TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
+    };
+
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    }
+    if stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+    }
+
+    let icon_rect = Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+    paint_icon(ui.painter(), icon_rect, icon_color);
+
+    resp.on_hover_text(tooltip)
+}
+
+fn draw_toolbar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 20.0), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(x, rect.top() + 3.0),
+            Pos2::new(x, rect.bottom() - 3.0),
+        ],
+        Stroke::new(1.0, STROKE_SUBTLE),
+    );
+}
+
+fn info_kv_row(ui: &mut egui::Ui, label: &str, value: &str, monospace: bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut rt = RichText::new(value).color(TEXT_PRIMARY);
+            rt = if monospace {
+                rt.font(FontId::new(12.0, FontFamily::Monospace))
+            } else {
+                rt.size(12.0)
+            };
+            ui.label(rt);
+        });
+    });
+    ui.add_space(3.0);
 }

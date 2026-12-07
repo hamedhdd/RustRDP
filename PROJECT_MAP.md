@@ -16,7 +16,7 @@ rust-rdp-client/
 ├── PROJECT_MAP.md      # Living codebase map
 └── src/
     ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
-    ├── artwork.rs      # Procedural cobalt bloom PC card texture & vector UI icon painters
+    ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError enum via thiserror
     ├── graphics.rs     # Multi-tier graphics probe & fallback: wgpu (DX12/Vulkan/WARP) -> pure-Rust CPU GDI software backend
@@ -24,13 +24,13 @@ rust-rdp-client/
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
     ├── rdp_file.rs     # Standard Windows .rdp file importer (UTF-8 & UTF-16LE) and exporter
-    ├── clipboard.rs    # NativeClipboardHost wrapping ironrdp-cliprdr-native WinClipboard
+    ├── clipboard.rs    # Pure-Rust DirectCliprdrBackend (bidirectional CF_UNICODETEXT + CF_HDROP file/folder copy with FD_PROGRESSUI)
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
-    ├── connector.rs    # X.224 -> TLS -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels
+    ├── connector.rs    # X.224 -> TLS (SPKI SHA-256 TOFU + RTT measurement) -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels
     ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
-    ├── renderer.rs     # Zero-lag coalesced SharedFramebuffer (dirty-rect merging, single GPU upload per VSync), PNG export
-    ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP commands
-    ├── session_window.rs # Separate OS RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode)
+    ├── renderer.rs     # Zero-lag coalesced SharedFramebuffer (dirty-rect merging, direct XRGB BitBlt & overlay restore), PNG export
+    ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP/Disconnect commands
+    ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, icon-only RDP connection bar + Connection Quality popover)
     ├── software_host.rs  # Direct zero-copy Win32 GDI BitBlt host (winit + softbuffer present_with_damage + egui chrome)
     ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + legacy migration
     ├── theme.rs        # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
@@ -52,7 +52,7 @@ rust-rdp-client/
 4. **Presentation (`graphics.rs` / `gui.rs` / `session_window.rs` / `renderer.rs`)**:
    - `graphics.rs` probes `wgpu` (DirectX 12 / Vulkan / WARP, restricted to DX12 inside `SM_REMOTESESSION`) before event-loop creation, and automatically falls back to `egui_software_backend` + `softbuffer` (pure-Rust CPU GDI) with a one-shot relaunch safety net if no GPU/WARP surface is available.
    - `SharedFramebufferSink` coalesces dirty rects in-place so the UI uploads at most one `set_partial` texture update per VSync.
-   - Active RDP sessions render in separate native OS windows (`ViewportClass::Immediate`) on GPU/WARP or embedded windows / full-screen areas (`ViewportClass::Embedded`) on the CPU GDI fallback.
+   - Active RDP sessions render in separate deferred native OS windows (`show_viewport_deferred`) on GPU or direct-blit full-screen / embedded windows (`software_host.rs`) on CPU GDI fallback, featuring a native icon-only RDP connection bar (Pin, 4-bar Connection Quality popover, Minimize, Restore/Fullscreen, Close).
    - Window keyboard/mouse events pass through `InputTranslator` -> `mpsc::UnboundedSender`.
 
 ## 3. CLI & Interface Contract

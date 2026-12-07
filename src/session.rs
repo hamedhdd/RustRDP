@@ -32,6 +32,8 @@ pub enum SessionCommand {
     SetMonitorLayout(Vec<MonitorInfo>),
     /// Immediately polls and flushes any recent local clipboard change before a remote Ctrl+V.
     SyncClipboardNow,
+    /// Gracefully closes the active RDP session immediately.
+    Disconnect,
 }
 
 /// Runs the active RDP session loop: decodes incoming server graphics/control PDUs,
@@ -43,7 +45,11 @@ pub async fn run_active_session(
     clipboard_state: Option<Arc<ClipboardSharedState>>,
     mut sink: Box<dyn FramebufferSink>,
 ) -> Result<()> {
-    let ConnectedSession { mut framed, result } = connected;
+    let ConnectedSession {
+        mut framed,
+        result,
+        connect_rtt_ms: _,
+    } = connected;
 
     let width = result.desktop_size.width;
     let height = result.desktop_size.height;
@@ -74,7 +80,21 @@ pub async fn run_active_session(
                 };
 
                 match cmd {
+                    SessionCommand::Disconnect => {
+                        info!("disconnect command received; shutting down RDP session");
+                        let outputs = active_stage.graceful_shutdown()?;
+                        let _ = handle_outputs(
+                            &mut framed,
+                            &mut image,
+                            outputs,
+                            sink.as_mut(),
+                            &mut sent_initial_full_frame,
+                        )
+                        .await?;
+                        break;
+                    }
                     SessionCommand::Input(mut events) => {
+                        let mut disconnect_requested = false;
                         // Coalesce any immediately queued input batches into a single FastPath write
                         while let Ok(next) = cmd_rx.try_recv() {
                             match next {
@@ -101,7 +121,24 @@ pub async fn run_active_session(
                                     }
                                 }
                                 SessionCommand::SetMonitorLayout(_) => {}
+                                SessionCommand::Disconnect => {
+                                    disconnect_requested = true;
+                                    break;
+                                }
                             }
+                        }
+                        if disconnect_requested {
+                            info!("disconnect command received; shutting down RDP session");
+                            let outputs = active_stage.graceful_shutdown()?;
+                            let _ = handle_outputs(
+                                &mut framed,
+                                &mut image,
+                                outputs,
+                                sink.as_mut(),
+                                &mut sent_initial_full_frame,
+                            )
+                            .await?;
+                            break;
                         }
                         let outputs = active_stage.process_fastpath_input(&mut image, &events)?;
                         if handle_outputs(

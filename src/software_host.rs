@@ -27,8 +27,9 @@ pub struct DirectBlitTarget {
     pub image_rect_pts: egui::Rect,
     /// `true` when the active session owns the full OS window in borderless fullscreen.
     pub is_fullscreen: bool,
-    /// `true` when a small floating overlay (such as the top fullscreen bar/handle) is drawn on top.
-    pub has_top_overlay: bool,
+    /// Bounding rect in `egui` logical points of any floating overlay (top connection bar,
+    /// hover tooltips, connection-quality popover) to composite on top of the direct blit.
+    pub overlay_rect_pts: Option<egui::Rect>,
 }
 
 enum SoftwareEvent {
@@ -51,7 +52,7 @@ struct SoftwareHostApp {
     last_surface_size: (u32, u32),
     last_direct_rect: Option<[usize; 4]>,
     last_direct_fullscreen: bool,
-    last_has_overlay: bool,
+    last_overlay_px: Option<[usize; 4]>,
     force_full_blit: bool,
     next_repaint_at: Option<Instant>,
     fatal_error: Option<String>,
@@ -84,7 +85,7 @@ impl SoftwareHostApp {
             last_surface_size: (0, 0),
             last_direct_rect: None,
             last_direct_fullscreen: false,
-            last_has_overlay: false,
+            last_overlay_px: None,
             force_full_blit: true,
             next_repaint_at: None,
             fatal_error: None,
@@ -211,10 +212,13 @@ impl SoftwareHostApp {
 
         if let Some(blit) = direct_blit {
             let target = rect_pts_to_px(blit.image_rect_pts, ppp, w, h);
+            let overlay_px = blit
+                .overlay_rect_pts
+                .map(|r| rect_pts_to_px(r, ppp, w, h))
+                .filter(|r| r[2] > 0 && r[3] > 0);
             let layout_changed = self.force_full_blit
                 || self.last_direct_rect != Some(target)
-                || self.last_direct_fullscreen != blit.is_fullscreen
-                || self.last_has_overlay != blit.has_top_overlay;
+                || self.last_direct_fullscreen != blit.is_fullscreen;
 
             if blit.is_fullscreen {
                 // FASTEST PATH: Borderless fullscreen direct Win32 GDI BitBlt!
@@ -231,8 +235,18 @@ impl SoftwareHostApp {
                     layout_changed,
                 );
 
-                // Composite ONLY tiny top overlay (floating bar / 8px handle) if present.
-                let overlay_rect = if blit.has_top_overlay {
+                // Union previous + current overlay bounds so hiding, moving tooltips, or
+                // closing the Connection Info popover cleanly restores desktop pixels behind it
+                // with zero shadow buildup and zero full-screen re-blit.
+                let overlay_damage = union_px_rects(self.last_overlay_px, overlay_px);
+                if let Some(restore_rect) = overlay_damage {
+                    if !layout_changed {
+                        blit.framebuffer
+                            .restore_dst_region_xrgb(&mut buffer, w, h, target, restore_rect);
+                    }
+                }
+
+                if overlay_px.is_some() {
                     let primitives = self
                         .egui_ctx
                         .tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -246,18 +260,11 @@ impl SoftwareHostApp {
                             full_output.pixels_per_point,
                         );
                     }
-                    // Top center overlay zone (max 560x56 logical px)
-                    let ow = ((580.0 * ppp).ceil() as usize).min(w);
-                    let oh = ((58.0 * ppp).ceil() as usize).min(h);
-                    let ox = (w.saturating_sub(ow)) / 2;
-                    Some([ox, 0, ow, oh])
-                } else {
-                    None
-                };
+                }
 
                 self.last_direct_rect = Some(target);
                 self.last_direct_fullscreen = true;
-                self.last_has_overlay = blit.has_top_overlay;
+                self.last_overlay_px = overlay_px;
                 self.force_full_blit = false;
 
                 let mut damages: Vec<SoftRect> = Vec::with_capacity(2);
@@ -285,7 +292,7 @@ impl SoftwareHostApp {
                             });
                         }
                     }
-                    if let Some([ox, oy, ow, oh]) = overlay_rect {
+                    if let Some([ox, oy, ow, oh]) = overlay_damage {
                         if let (Some(nw), Some(nh)) =
                             (NonZeroU32::new(ow as u32), NonZeroU32::new(oh as u32))
                         {
@@ -325,7 +332,7 @@ impl SoftwareHostApp {
 
                 self.last_direct_rect = Some(target);
                 self.last_direct_fullscreen = false;
-                self.last_has_overlay = false;
+                self.last_overlay_px = None;
                 self.force_full_blit = false;
 
                 let _ = buffer.present();
@@ -336,7 +343,7 @@ impl SoftwareHostApp {
         // Standard UI path (Devices gallery, settings, password modal, cert prompt)
         self.last_direct_rect = None;
         self.last_direct_fullscreen = false;
-        self.last_has_overlay = false;
+        self.last_overlay_px = None;
         self.force_full_blit = false;
 
         let primitives = self
@@ -422,7 +429,13 @@ impl ApplicationHandler<SoftwareEvent> for SoftwareHostApp {
             return;
         }
 
-        if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+        if matches!(
+            event,
+            WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(true)
+                | WindowEvent::Occluded(false)
+        ) {
             self.force_full_blit = true;
         }
 
@@ -451,11 +464,25 @@ impl ApplicationHandler<SoftwareEvent> for SoftwareHostApp {
 }
 
 fn rect_pts_to_px(rect: egui::Rect, ppp: f32, max_w: usize, max_h: usize) -> [usize; 4] {
-    let x0 = ((rect.min.x * ppp).round().max(0.0) as usize).min(max_w);
-    let y0 = ((rect.min.y * ppp).round().max(0.0) as usize).min(max_h);
-    let x1 = ((rect.max.x * ppp).round().max(0.0) as usize).min(max_w);
-    let y1 = ((rect.max.y * ppp).round().max(0.0) as usize).min(max_h);
+    let x0 = ((rect.min.x * ppp).floor().max(0.0) as usize).min(max_w);
+    let y0 = ((rect.min.y * ppp).floor().max(0.0) as usize).min(max_h);
+    let x1 = ((rect.max.x * ppp).ceil().max(0.0) as usize).min(max_w);
+    let y1 = ((rect.max.y * ppp).ceil().max(0.0) as usize).min(max_h);
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+fn union_px_rects(a: Option<[usize; 4]>, b: Option<[usize; 4]>) -> Option<[usize; 4]> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (Some([ax, ay, aw, ah]), Some([bx, by, bw, bh])) => {
+            let x0 = ax.min(bx);
+            let y0 = ay.min(by);
+            let x1 = (ax + aw).max(bx + bw);
+            let y1 = (ay + ah).max(by + bh);
+            Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
+        }
+    }
 }
 
 /// Runs RustRDP using the direct-blit Win32 GDI software host (`softbuffer` + `present_with_damage`

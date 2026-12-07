@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-07
+
+### Fixed
+- **Disconnect & Deferred Viewport Lifecycle (`src/gui.rs`, `src/session.rs`, `src/session_window.rs`)**:
+  - Fixed session Disconnect / Close buttons (and Cancel / Trust Certificate / Reconnect buttons) failing to close or wake the parent Devices gallery in GPU (`show_viewport_deferred`) mode — calling `parent_ctx.request_repaint()` inside a deferred child viewport only repainted the child viewport rather than `ViewportId::ROOT`. Now explicitly wakes `ViewportId::ROOT`, sends `ViewportCommand::Close` immediately, and keeps child viewports intact across certificate trust & reconnect retries.
+  - Added explicit `SessionCommand::Disconnect` with immediate graceful RDP shutdown in `src/session.rs` and wired it across all session close/disconnect paths (fullscreen bar close, windowed toolbar close, OS window close, and gallery card Disconnect action).
+  - Changed the fullscreen connection bar layer from `Order::Tooltip` to `Order::Foreground` so button interactions and hover tooltips work reliably above the remote desktop canvas.
+  - Added `SharedFramebuffer::restore_dst_region_xrgb` (`src/renderer.rs`) and dynamic `overlay_rect_pts` tracking (`src/software_host.rs`) so floating connection bars, hover tooltips, and the Connection Quality popover never clip, ghost, or accumulate drop-shadow darkening in direct-blit CPU GDI mode, plus full-blit refresh after restoring from Minimize.
+
+### Changed
+- **Native Windows RDP Icon-Only Top Connection Bar (`src/artwork.rs`, `src/session_window.rs`, `src/connector.rs`)**:
+  - Replaced text buttons on both the fullscreen floating connection bar and windowed session top toolbar with crisp uniform 1.5px vector icon buttons (`28×24` Fluent 2 controls with tooltips and native Windows 11 `#C42B1C` red Close hover):
+    - **Fullscreen bar**: Pin (upright filled accent when pinned, tilted outlined when unpinned), 4-bar Connection Quality signal icon, centered host address, Minimize, Restore Down, and Close/Disconnect.
+    - **Windowed toolbar**: 4-bar Connection Quality signal icon, host address + tabular stats, Fit/1:1 scaling icon, Fullscreen expand icon, Minimize, and Close/Disconnect.
+  - Added real TCP handshake latency measurement (`connect_rtt_ms` in `src/connector.rs`) driving the 4-bar signal meter and a clickable **Connection quality** popover showing quality rating, measured latency, host, resolution, live FPS, codec, and TLS/NLA security mode.
+
 ## [0.13.0] - 2026-12-07
 
 ### Changed
