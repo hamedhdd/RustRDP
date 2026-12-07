@@ -17,7 +17,7 @@ rust-rdp-client/
 └── src/
     ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
     ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
-    ├── audio.rs        # Pure-Rust WinAudioRdpsndChannel (RDPSND PCM negotiation + non-blocking Win32 waveOut playback)
+    ├── audio.rs        # Self-contained [MS-RDPEA] RDPSND engine (AUDIO_PLAYBACK_DVC + static rdpsnd + Win32 waveOut playback)
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
     ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
     ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner

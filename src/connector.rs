@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ironrdp::cliprdr::backend::CliprdrBackendFactory;
@@ -22,7 +23,7 @@ use tracing::info;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
-use crate::audio::WinAudioRdpsndChannel;
+use crate::audio::{AudioPlayer, WinAudioPlaybackDvc, WinAudioRdpsndChannel};
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
 use crate::error::{RdpClientError, Result};
@@ -136,13 +137,21 @@ pub async fn connect_rdp(
         }
     }
 
-    // Optional RDPSND (local audio playback) + RDPDR (local folder/drive redirection, which requires RDPSND)
-    if cfg.resources.audio_mode == AudioMode::PlayLocal {
-        connector = connector.with_static_channel(WinAudioRdpsndChannel::new());
-        info!("enabled RDPSND native local audio playback channel");
-    } else if cfg.resources.redirect_drive {
-        connector = connector.with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
-    }
+    // Optional RDPSND (local audio playback over static `rdpsnd` + dynamic `AUDIO_PLAYBACK_DVC`)
+    // plus RDPDR companion channel when drive redirection is enabled without local audio.
+    let audio_player = if cfg.resources.audio_mode == AudioMode::PlayLocal {
+        let player = Arc::new(AudioPlayer::spawn_native());
+        connector =
+            connector.with_static_channel(WinAudioRdpsndChannel::with_player(Arc::clone(&player)));
+        info!("enabled RDPSND native local audio playback (static + DVC)");
+        Some(player)
+    } else {
+        if cfg.resources.redirect_drive {
+            connector = connector.with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
+        None
+    };
+
     if cfg.resources.redirect_drive {
         let drive_root = PathBuf::from(&cfg.resources.drive_path);
         let share_name = cfg.resources.drive_name.clone();
@@ -153,11 +162,13 @@ pub async fn connect_rdp(
         info!(share = %share_name, path = %cfg.resources.drive_path, "enabled RDPDR drive redirection");
     }
 
-    // Optional DISP (dynamic display resize + multi-monitor layout via DRDYNVC)
-    if cfg.resources.dynamic_resize || cfg.monitor_layout.len() > 1 {
-        let initial_monitors = cfg.monitor_layout.clone();
-        let dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(
-            move |_caps| {
+    // Dynamic virtual channels (`DRDYNVC`): Display Control (`DISP`) and `AUDIO_PLAYBACK_DVC`
+    let needs_disp = cfg.resources.dynamic_resize || cfg.monitor_layout.len() > 1;
+    if needs_disp || audio_player.is_some() {
+        let mut dvc = DrdynvcClient::new();
+        if needs_disp {
+            let initial_monitors = cfg.monitor_layout.clone();
+            dvc = dvc.with_dynamic_channel(DisplayControlClient::new(move |_caps| {
                 if initial_monitors.len() > 1 {
                     if let Some(layout) =
                         crate::monitors::build_display_control_layout(&initial_monitors)
@@ -167,13 +178,16 @@ pub async fn connect_rdp(
                     }
                 }
                 Ok(Vec::new())
-            },
-        ));
+            }));
+            info!(
+                monitors = cfg.monitor_layout.len(),
+                "enabled DISP dynamic display / multi-monitor channel"
+            );
+        }
+        if let Some(player) = audio_player {
+            dvc = dvc.with_dynamic_channel(WinAudioPlaybackDvc::with_player(player));
+        }
         connector = connector.with_static_channel(dvc);
-        info!(
-            monitors = cfg.monitor_layout.len(),
-            "enabled DISP dynamic display / multi-monitor channel"
-        );
     }
 
     // Phase 1: X.224 Connection Request / Confirm

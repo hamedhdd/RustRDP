@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-07
+
+### Fixed
+- **Spec-Compliant MS-RDPEA Audio Engine & `AUDIO_PLAYBACK_DVC` (`src/audio.rs`, `src/connector.rs`, `src/config.rs`)**:
+  - Replaced `ironrdp-rdpsnd`'s buggy PDU decoder/encoder with a self-contained `[MS-RDPEA]` engine (`RdpsndEngine`):
+    - Echoes the exact raw `SNDC_TRAINING` `wPackSize` in `SNDC_TRAININGCONFIRM` (fixes Windows RDPSND rejecting training due to `wPackSize - 8`).
+    - Properly parses two-packet legacy `SNDC_WAVE` (`WaveInfo` + continuation stream) as well as `SNDC_WAVE2`, `wVersion >= 9` format lists (clamped safely to `<= 8`), and `WAVE_FORMAT_EXTENSIBLE` PCM (`KSDATAFORMAT_SUBTYPE_PCM`).
+  - Registered **`AUDIO_PLAYBACK_DVC`** on `DRDYNVC` alongside static `rdpsnd` (sharing one `Arc<AudioPlayer>` Win32 `waveOut` worker) so modern Windows 10/11 and Server hosts stream audio reliably over whichever transport they select.
+  - Added lightweight milestone diagnostics in `%APPDATA%\RustRDP\audio.log` (reset per session, zero per-packet overhead) and changed `LocalResourcesConfig::default().audio_mode` to `PlayLocal`.
+
 ## [0.15.0] - 2026-12-07
 
 ### Fixed

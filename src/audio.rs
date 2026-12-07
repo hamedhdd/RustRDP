@@ -1,37 +1,99 @@
+use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::io::Write as _;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use ironrdp::core::{impl_as_any, Decode as _, ReadCursor};
+use ironrdp::core::{ensure_size, AsAny, Encode, EncodeResult, WriteCursor};
+use ironrdp::dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
 use ironrdp::pdu::gcc::ChannelName;
-use ironrdp::pdu::{decode_err, PduResult};
-use ironrdp::rdpsnd::pdu::{
-    AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, QualityMode,
-    QualityModePdu, ServerAudioOutputPdu, TrainingConfirmPdu, Version, WaveConfirmPdu, WaveFormat,
-};
-use ironrdp::svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
+use ironrdp::pdu::PduResult;
+use ironrdp::svc::{CompressionCondition, SvcClientProcessor, SvcEncode, SvcMessage, SvcProcessor};
 use tracing::{debug, info, warn};
 
-/// Filters server-advertised `AudioFormat` entries down to clean uncompressed PCM
+use crate::storage;
+
+// [MS-RDPEA] Server/Client Audio Output PDU message types
+const SNDC_CLOSE: u8 = 0x01;
+const SNDC_WAVE: u8 = 0x02;
+const SNDC_SETVOLUME: u8 = 0x03;
+const SNDC_SETPITCH: u8 = 0x04;
+const SNDC_WAVECONFIRM: u8 = 0x05;
+const SNDC_TRAINING: u8 = 0x06;
+const SNDC_FORMATS: u8 = 0x07;
+const SNDC_CRYPTKEY: u8 = 0x08;
+const SNDC_WAVEENCRYPT: u8 = 0x09;
+const SNDC_QUALITYMODE: u8 = 0x0C;
+const SNDC_WAVE2: u8 = 0x0D;
+
+const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+const TSSNDCAPS_ALIVE: u32 = 0x0000_0001;
+const TSSNDCAPS_VOLUME: u32 = 0x0000_0002;
+const HIGH_QUALITY_MODE: u16 = 0x0002;
+
+/// Little-endian Windows GUID bytes for `KSDATAFORMAT_SUBTYPE_PCM`
+/// (`00000001-0000-0010-8000-00aa00389b71`).
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+    0x71,
+];
+
+/// Represents an uncompressed PCM `AUDIO_FORMAT` entry from `[MS-RDPEA] 2.2.2.1.1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcmAudioFormat {
+    pub format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub bits_per_sample: u16,
+    pub extra_data: Vec<u8>,
+}
+
+impl PcmAudioFormat {
+    fn encode_wire(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.format_tag.to_le_bytes());
+        out.extend_from_slice(&self.n_channels.to_le_bytes());
+        out.extend_from_slice(&self.n_samples_per_sec.to_le_bytes());
+        out.extend_from_slice(&self.n_avg_bytes_per_sec.to_le_bytes());
+        out.extend_from_slice(&self.n_block_align.to_le_bytes());
+        out.extend_from_slice(&self.bits_per_sample.to_le_bytes());
+        let cb_size = u16::try_from(self.extra_data.len()).unwrap_or(0);
+        out.extend_from_slice(&cb_size.to_le_bytes());
+        if cb_size > 0 {
+            out.extend_from_slice(&self.extra_data[..usize::from(cb_size)]);
+        }
+    }
+
+    fn is_supported_pcm(&self) -> bool {
+        let is_pcm_tag = match self.format_tag {
+            WAVE_FORMAT_PCM_TAG => true,
+            WAVE_FORMAT_EXTENSIBLE_TAG => {
+                self.extra_data.len() >= 22
+                    && self.extra_data[6..22] == KSDATAFORMAT_SUBTYPE_PCM
+            }
+            _ => false,
+        };
+        if !is_pcm_tag {
+            return false;
+        }
+        (1..=2).contains(&self.n_channels)
+            && matches!(self.bits_per_sample, 8 | 16 | 24 | 32)
+            && (8_000..=192_000).contains(&self.n_samples_per_sec)
+            && self.n_block_align > 0
+            && self.n_avg_bytes_per_sec > 0
+    }
+}
+
+/// Filters server-advertised `AUDIO_FORMAT` entries down to uncompressed PCM
 /// formats natively playable by Win32 `waveOut`, sorted deterministically with
-/// CD/DVD-quality 16-bit stereo (`48 kHz` / `44.1 kHz`) first so format indices
-/// stay stable across renegotiation.
-pub fn select_supported_pcm_formats(server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
-    let mut pcm: Vec<AudioFormat> = Vec::new();
+/// plain `WAVE_FORMAT_PCM` 16-bit stereo (`48 kHz` / `44.1 kHz`) first so format
+/// indices remain predictable across sessions.
+pub fn select_supported_pcm_formats(server_formats: &[PcmAudioFormat]) -> Vec<PcmAudioFormat> {
+    let mut pcm: Vec<PcmAudioFormat> = Vec::new();
     for af in server_formats {
-        if af.format != WaveFormat::PCM {
-            continue;
-        }
-        if !(1..=2).contains(&af.n_channels) {
-            continue;
-        }
-        if !matches!(af.bits_per_sample, 8 | 16 | 24 | 32) {
-            continue;
-        }
-        if !(8_000..=192_000).contains(&af.n_samples_per_sec) {
-            continue;
-        }
-        if af.n_block_align == 0 || af.n_avg_bytes_per_sec == 0 {
+        if !af.is_supported_pcm() {
             continue;
         }
         if !pcm.contains(af) {
@@ -48,7 +110,12 @@ pub fn select_supported_pcm_formats(server_formats: &[AudioFormat]) -> Vec<Audio
     pcm
 }
 
-fn pcm_preference_score(af: &AudioFormat) -> u32 {
+fn pcm_preference_score(af: &PcmAudioFormat) -> u32 {
+    let tag_score = if af.format_tag == WAVE_FORMAT_PCM_TAG {
+        1000
+    } else {
+        500
+    };
     let bit_score = match af.bits_per_sample {
         16 => 400,
         24 => 300,
@@ -64,12 +131,63 @@ fn pcm_preference_score(af: &AudioFormat) -> u32 {
         16_000 => 10,
         _ => 5,
     };
-    bit_score + ch_score + rate_score
+    tag_score + bit_score + ch_score + rate_score
+}
+
+/// Wrapper implementing `Encode + SvcEncode + DvcEncode` so pre-encoded MS-RDPEA PDUs
+/// can be dispatched identically over static `rdpsnd` and dynamic `AUDIO_PLAYBACK_DVC`.
+#[derive(Debug, Clone)]
+struct RawRdpsndPdu(Vec<u8>);
+
+impl Encode for RawRdpsndPdu {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_slice(&self.0);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "RdpsndRawPdu"
+    }
+
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl SvcEncode for RawRdpsndPdu {}
+impl DvcEncode for RawRdpsndPdu {}
+
+fn audio_log_path() -> Option<std::path::PathBuf> {
+    let mut path = storage::profiles_path()?;
+    path.set_file_name("audio.log");
+    Some(path)
+}
+
+fn reset_audio_diag_log() {
+    if let Some(path) = audio_log_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, "=== RustRDP audio session start ===\n");
+    }
+}
+
+fn append_audio_diag(msg: &str) {
+    if let Some(path) = audio_log_path() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
 }
 
 #[derive(Debug)]
 enum AudioCommand {
-    Play { format: AudioFormat, pcm: Vec<u8> },
+    Play { format: PcmAudioFormat, pcm: Vec<u8> },
     SetVolume { left: u16, right: u16 },
     Close,
 }
@@ -78,10 +196,12 @@ enum AudioCommand {
 #[derive(Debug)]
 pub struct AudioPlayer {
     tx: Option<mpsc::Sender<AudioCommand>>,
+    diag_enabled: bool,
 }
 
 impl AudioPlayer {
     pub fn spawn_native() -> Self {
+        reset_audio_diag_log();
         #[cfg(windows)]
         {
             let (tx, rx) = mpsc::channel();
@@ -89,25 +209,38 @@ impl AudioPlayer {
                 .name("rdpsnd-audio".to_owned())
                 .spawn(move || windows_audio::run_audio_worker(rx))
             {
-                Ok(_) => Self { tx: Some(tx) },
+                Ok(_) => Self {
+                    tx: Some(tx),
+                    diag_enabled: true,
+                },
                 Err(err) => {
                     warn!(error = %err, "Failed to spawn RDPSND audio playback thread");
-                    Self { tx: None }
+                    append_audio_diag(&format!("spawn thread error: {err}"));
+                    Self {
+                        tx: None,
+                        diag_enabled: true,
+                    }
                 }
             }
         }
         #[cfg(not(windows))]
         {
-            Self { tx: None }
+            Self {
+                tx: None,
+                diag_enabled: true,
+            }
         }
     }
 
     #[cfg(test)]
     pub fn silent_for_test() -> Self {
-        Self { tx: None }
+        Self {
+            tx: None,
+            diag_enabled: false,
+        }
     }
 
-    pub fn play(&self, format: AudioFormat, pcm: Vec<u8>) {
+    pub fn play(&self, format: PcmAudioFormat, pcm: Vec<u8>) {
         if pcm.is_empty() {
             return;
         }
@@ -125,6 +258,12 @@ impl AudioPlayer {
     pub fn close(&self) {
         if let Some(ref tx) = self.tx {
             let _ = tx.send(AudioCommand::Close);
+        }
+    }
+
+    fn log_milestone(&self, line: &str) {
+        if self.diag_enabled {
+            append_audio_diag(line);
         }
     }
 }
@@ -148,14 +287,16 @@ mod windows_audio {
 
     struct ActiveDevice {
         hwo: HWAVEOUT,
-        format: AudioFormat,
+        format: PcmAudioFormat,
         in_flight: VecDeque<InFlightBuffer>,
         queued_bytes: usize,
     }
 
     impl ActiveDevice {
-        fn open(format: &AudioFormat, volume: (u16, u16)) -> Option<Self> {
+        fn open(format: &PcmAudioFormat, volume: (u16, u16)) -> Option<Self> {
             let wfx = WAVEFORMATEX {
+                // Always open winmm with standard WAVE_FORMAT_PCM even if negotiated
+                // wire format was WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_PCM.
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: format.n_channels,
                 nSamplesPerSec: format.n_samples_per_sec,
@@ -167,16 +308,7 @@ mod windows_audio {
 
             let mut hwo: HWAVEOUT = std::ptr::null_mut();
             // SAFETY: `wfx` is a valid stack `WAVEFORMATEX` read synchronously during `waveOutOpen`.
-            let rc = unsafe {
-                waveOutOpen(
-                    &mut hwo,
-                    WAVE_MAPPER,
-                    &wfx,
-                    0,
-                    0,
-                    CALLBACK_NULL,
-                )
-            };
+            let rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
             if rc != 0 || hwo.is_null() {
                 warn!(
                     rc,
@@ -185,6 +317,10 @@ mod windows_audio {
                     bits = format.bits_per_sample,
                     "waveOutOpen failed for RDPSND format"
                 );
+                append_audio_diag(&format!(
+                    "waveOutOpen failed rc={rc} rate={} ch={} bits={}",
+                    format.n_samples_per_sec, format.n_channels, format.bits_per_sample
+                ));
                 return None;
             }
 
@@ -200,6 +336,10 @@ mod windows_audio {
                 bits = format.bits_per_sample,
                 "Opened Windows waveOut device for remote audio playback"
             );
+            append_audio_diag(&format!(
+                "waveOutOpen OK rate={} ch={} bits={}",
+                format.n_samples_per_sec, format.n_channels, format.bits_per_sample
+            ));
 
             Some(Self {
                 hwo,
@@ -209,7 +349,7 @@ mod windows_audio {
             })
         }
 
-        fn matches_format(&self, fmt: &AudioFormat) -> bool {
+        fn matches_format(&self, fmt: &PcmAudioFormat) -> bool {
             self.format.n_channels == fmt.n_channels
                 && self.format.n_samples_per_sec == fmt.n_samples_per_sec
                 && self.format.bits_per_sample == fmt.bits_per_sample
@@ -376,56 +516,351 @@ struct PendingWaveInfo {
     first_four: [u8; 4],
 }
 
-/// Pure-Rust `RDPSND` Static Virtual Channel processor with native Win32 PCM playback.
-///
-/// Replaces `ironrdp_rdpsnd::client::Rdpsnd`'s `HashSet`-randomized format negotiation
-/// with deterministic PCM format selection, handles both `Wave2` (>= v8) and legacy two-part
-/// `WaveInfo` + data streams, and dispatches decoded PCM samples to a non-blocking Win32
-/// `waveOut` worker thread.
+/// Self-contained MS-RDPEA state machine shared between static `rdpsnd` and dynamic
+/// `AUDIO_PLAYBACK_DVC` transports.
+#[derive(Debug)]
+pub struct RdpsndEngine {
+    transport_name: &'static str,
+    player: Arc<AudioPlayer>,
+    negotiated_formats: Vec<PcmAudioFormat>,
+    pending_wave: Option<PendingWaveInfo>,
+    logged_first_wave: bool,
+}
+
+impl RdpsndEngine {
+    pub fn new(transport_name: &'static str, player: Arc<AudioPlayer>) -> Self {
+        Self {
+            transport_name,
+            player,
+            negotiated_formats: Vec::new(),
+            pending_wave: None,
+            logged_first_wave: false,
+        }
+    }
+
+    fn format_at(&self, format_no: u16) -> Option<&PcmAudioFormat> {
+        self.negotiated_formats
+            .get(usize::from(format_no))
+            .or_else(|| self.negotiated_formats.first())
+    }
+
+    pub fn close(&mut self) {
+        self.pending_wave = None;
+        self.player.close();
+    }
+
+    pub fn process_bytes(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+        // Legacy MS-RDPEA (< v8) sends SNDC_WAVE (16-byte WaveInfo containing first 4 sample bytes)
+        // followed immediately by a continuation packet whose first 4 bytes are zero padding.
+        if let Some(info) = self.pending_wave.take() {
+            let mut pcm = Vec::with_capacity(payload.len());
+            pcm.extend_from_slice(&info.first_four);
+            if payload.len() > 4 {
+                pcm.extend_from_slice(&payload[4..]);
+            }
+            if !self.logged_first_wave {
+                self.logged_first_wave = true;
+                self.player.log_milestone(&format!(
+                    "[{}] first legacy Wave chunk received ({} bytes, fmt #{})",
+                    self.transport_name,
+                    pcm.len(),
+                    info.format_no
+                ));
+            }
+            if let Some(fmt) = self.format_at(info.format_no).cloned() {
+                self.player.play(fmt, pcm);
+            }
+            return vec![encode_wave_confirm(info.timestamp, info.block_no)];
+        }
+
+        if payload.len() < 4 {
+            return Vec::new();
+        }
+        let msg_type = payload[0];
+        let body_size = u16::from_le_bytes([payload[2], payload[3]]);
+
+        match msg_type {
+            SNDC_FORMATS => self.handle_formats(payload),
+            SNDC_TRAINING => self.handle_training(payload),
+            SNDC_WAVE2 => self.handle_wave2(payload),
+            SNDC_WAVE => self.handle_wave(payload, body_size),
+            SNDC_SETVOLUME => {
+                if payload.len() >= 8 {
+                    let left = u16::from_le_bytes([payload[4], payload[5]]);
+                    let right = u16::from_le_bytes([payload[6], payload[7]]);
+                    self.player.set_volume(left, right);
+                }
+                Vec::new()
+            }
+            SNDC_CLOSE => {
+                self.player
+                    .log_milestone(&format!("[{}] SNDC_CLOSE received", self.transport_name));
+                self.close();
+                Vec::new()
+            }
+            SNDC_SETPITCH | SNDC_CRYPTKEY | SNDC_WAVEENCRYPT => Vec::new(),
+            other => {
+                debug!(
+                    transport = self.transport_name,
+                    msg_type = other,
+                    body_size,
+                    "Ignoring unsupported optional RDPSND PDU"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_formats(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+        // 4-byte SNDPROLOG + 20-byte SERVER_AUDIO_VERSION_AND_FORMATS fixed header = 24 bytes
+        if payload.len() < 24 {
+            return Vec::new();
+        }
+
+        let n_formats = u16::from_le_bytes([payload[18], payload[19]]);
+        let server_version = u16::from_le_bytes([payload[21], payload[22]]);
+
+        let mut parsed = Vec::with_capacity(usize::from(n_formats));
+        let mut off = 24usize;
+        for _ in 0..n_formats {
+            if off + 18 > payload.len() {
+                break;
+            }
+            let format_tag = u16::from_le_bytes([payload[off], payload[off + 1]]);
+            let n_channels = u16::from_le_bytes([payload[off + 2], payload[off + 3]]);
+            let n_samples_per_sec = u32::from_le_bytes([
+                payload[off + 4],
+                payload[off + 5],
+                payload[off + 6],
+                payload[off + 7],
+            ]);
+            let n_avg_bytes_per_sec = u32::from_le_bytes([
+                payload[off + 8],
+                payload[off + 9],
+                payload[off + 10],
+                payload[off + 11],
+            ]);
+            let n_block_align = u16::from_le_bytes([payload[off + 12], payload[off + 13]]);
+            let bits_per_sample = u16::from_le_bytes([payload[off + 14], payload[off + 15]]);
+            let cb_size = usize::from(u16::from_le_bytes([payload[off + 16], payload[off + 17]]));
+            off += 18;
+            if off + cb_size > payload.len() {
+                break;
+            }
+            let extra_data = payload[off..off + cb_size].to_vec();
+            off += cb_size;
+            parsed.push(PcmAudioFormat {
+                format_tag,
+                n_channels,
+                n_samples_per_sec,
+                n_avg_bytes_per_sec,
+                n_block_align,
+                bits_per_sample,
+                extra_data,
+            });
+        }
+
+        self.negotiated_formats = select_supported_pcm_formats(&parsed);
+        let client_version = server_version.clamp(2, 8);
+
+        if let Some(primary) = self.negotiated_formats.first() {
+            info!(
+                transport = self.transport_name,
+                server_version,
+                client_version,
+                offered = parsed.len(),
+                selected = self.negotiated_formats.len(),
+                rate = primary.n_samples_per_sec,
+                channels = primary.n_channels,
+                bits = primary.bits_per_sample,
+                "Negotiated RDPSND PCM audio formats"
+            );
+            self.player.log_milestone(&format!(
+                "[{}] formats OK: server_v={server_version} client_v={client_version} offered={} selected={} primary={}Hz/{}ch/{}bit",
+                self.transport_name,
+                parsed.len(),
+                self.negotiated_formats.len(),
+                primary.n_samples_per_sec,
+                primary.n_channels,
+                primary.bits_per_sample
+            ));
+        } else {
+            warn!(
+                transport = self.transport_name,
+                server_formats = parsed.len(),
+                "Server offered no supported uncompressed PCM audio formats"
+            );
+            self.player.log_milestone(&format!(
+                "[{}] formats WARNING: offered={} selected=0",
+                self.transport_name,
+                parsed.len()
+            ));
+        }
+
+        let formats_pdu = encode_client_formats(client_version, &self.negotiated_formats);
+        let mut out = vec![formats_pdu];
+        if server_version >= 6 {
+            out.push(encode_quality_mode(HIGH_QUALITY_MODE));
+        }
+        out
+    }
+
+    fn handle_training(&self, payload: &[u8]) -> Vec<Vec<u8>> {
+        if payload.len() < 8 {
+            return Vec::new();
+        }
+        let timestamp = u16::from_le_bytes([payload[4], payload[5]]);
+        let pack_size = u16::from_le_bytes([payload[6], payload[7]]);
+        self.player.log_milestone(&format!(
+            "[{}] SNDC_TRAINING ts={timestamp} raw_wPackSize={pack_size}",
+            self.transport_name
+        ));
+        vec![encode_training_confirm(timestamp, pack_size)]
+    }
+
+    fn handle_wave2(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+        // 4-byte SNDPROLOG + 12-byte SNDWAVE2 header = 16 bytes
+        if payload.len() < 16 {
+            return Vec::new();
+        }
+        let timestamp = u16::from_le_bytes([payload[4], payload[5]]);
+        let format_no = u16::from_le_bytes([payload[6], payload[7]]);
+        let block_no = payload[8];
+        let pcm = &payload[16..];
+
+        if !self.logged_first_wave {
+            self.logged_first_wave = true;
+            self.player.log_milestone(&format!(
+                "[{}] first SNDC_WAVE2 received ({} bytes, fmt #{format_no})",
+                self.transport_name,
+                pcm.len()
+            ));
+        }
+        if let Some(fmt) = self.format_at(format_no).cloned() {
+            self.player.play(fmt, pcm.to_vec());
+        }
+        vec![encode_wave_confirm(timestamp, block_no)]
+    }
+
+    fn handle_wave(&mut self, payload: &[u8], _body_size: u16) -> Vec<Vec<u8>> {
+        // 4-byte SNDPROLOG + 12-byte WaveInfo = 16 bytes
+        if payload.len() < 16 {
+            return Vec::new();
+        }
+        let timestamp = u16::from_le_bytes([payload[4], payload[5]]);
+        let format_no = u16::from_le_bytes([payload[6], payload[7]]);
+        let block_no = payload[8];
+        let first_four = [payload[12], payload[13], payload[14], payload[15]];
+
+        if payload.len() == 16 {
+            // Standard split two-packet SNDC_WAVE: wait for continuation packet next
+            self.pending_wave = Some(PendingWaveInfo {
+                timestamp,
+                format_no,
+                block_no,
+                first_four,
+            });
+            return Vec::new();
+        }
+
+        // Combined single-buffer fallback if continuation bytes arrived inline
+        let mut pcm = Vec::with_capacity(payload.len().saturating_sub(16));
+        pcm.extend_from_slice(&first_four);
+        if payload.len() > 20 {
+            pcm.extend_from_slice(&payload[20..]);
+        }
+        if !self.logged_first_wave {
+            self.logged_first_wave = true;
+            self.player.log_milestone(&format!(
+                "[{}] first inline SNDC_WAVE received ({} bytes, fmt #{format_no})",
+                self.transport_name,
+                pcm.len()
+            ));
+        }
+        if let Some(fmt) = self.format_at(format_no).cloned() {
+            self.player.play(fmt, pcm);
+        }
+        vec![encode_wave_confirm(timestamp, block_no)]
+    }
+}
+
+fn wrap_sndprolog(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let body_size = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(msg_type);
+    out.push(0); // bPad
+    out.extend_from_slice(&body_size.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn encode_client_formats(version: u16, formats: &[PcmAudioFormat]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(20 + formats.len() * 18);
+    body.extend_from_slice(&(TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME).to_le_bytes()); // dwFlags
+    body.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes()); // dwVolume (left=0xFFFF, right=0xFFFF)
+    body.extend_from_slice(&0x0001_0000_u32.to_le_bytes()); // dwPitch
+    body.extend_from_slice(&0_u16.to_le_bytes()); // wDGramPort (TCP only)
+    let count = u16::try_from(formats.len()).unwrap_or(0);
+    body.extend_from_slice(&count.to_le_bytes()); // wNumberOfFormats
+    body.push(0); // cLastBlockConfirmed
+    body.extend_from_slice(&version.to_le_bytes()); // wVersion
+    body.push(0); // bPad
+    for fmt in formats.iter().take(usize::from(count)) {
+        fmt.encode_wire(&mut body);
+    }
+    wrap_sndprolog(SNDC_FORMATS, &body)
+}
+
+fn encode_quality_mode(mode: u16) -> Vec<u8> {
+    let mut body = [0u8; 4];
+    body[0..2].copy_from_slice(&mode.to_le_bytes());
+    wrap_sndprolog(SNDC_QUALITYMODE, &body)
+}
+
+fn encode_training_confirm(timestamp: u16, pack_size: u16) -> Vec<u8> {
+    let mut body = [0u8; 4];
+    body[0..2].copy_from_slice(&timestamp.to_le_bytes());
+    body[2..4].copy_from_slice(&pack_size.to_le_bytes());
+    wrap_sndprolog(SNDC_TRAINING, &body)
+}
+
+fn encode_wave_confirm(timestamp: u16, block_no: u8) -> Vec<u8> {
+    let mut body = [0u8; 4];
+    body[0..2].copy_from_slice(&timestamp.to_le_bytes());
+    body[2] = block_no;
+    wrap_sndprolog(SNDC_WAVECONFIRM, &body)
+}
+
+/// Static Virtual Channel (`rdpsnd`) RDPSND handler for Windows remote audio playback.
 #[derive(Debug)]
 pub struct WinAudioRdpsndChannel {
-    player: AudioPlayer,
-    negotiated_formats: Vec<AudioFormat>,
-    server_version: Option<Version>,
-    pending_wave_info: Option<PendingWaveInfo>,
+    engine: RdpsndEngine,
 }
 
 impl WinAudioRdpsndChannel {
     pub const NAME: ChannelName = ChannelName::from_static(b"rdpsnd\0\0");
 
-    pub fn new() -> Self {
+    pub fn with_player(player: Arc<AudioPlayer>) -> Self {
         Self {
-            player: AudioPlayer::spawn_native(),
-            negotiated_formats: Vec::new(),
-            server_version: None,
-            pending_wave_info: None,
+            engine: RdpsndEngine::new("SVC:rdpsnd", player),
         }
     }
 
     #[cfg(test)]
     pub fn new_for_test() -> Self {
-        Self {
-            player: AudioPlayer::silent_for_test(),
-            negotiated_formats: Vec::new(),
-            server_version: None,
-            pending_wave_info: None,
-        }
-    }
-
-    fn format_at(&self, format_no: u16) -> Option<&AudioFormat> {
-        self.negotiated_formats
-            .get(usize::from(format_no))
-            .or_else(|| self.negotiated_formats.first())
+        Self::with_player(Arc::new(AudioPlayer::silent_for_test()))
     }
 }
 
-impl Default for WinAudioRdpsndChannel {
-    fn default() -> Self {
-        Self::new()
+impl AsAny for WinAudioRdpsndChannel {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }
-
-impl_as_any!(WinAudioRdpsndChannel);
 
 impl SvcProcessor for WinAudioRdpsndChannel {
     fn channel_name(&self) -> ChannelName {
@@ -437,167 +872,141 @@ impl SvcProcessor for WinAudioRdpsndChannel {
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        // Legacy RDP (< v8) sends SNDC_WAVE (containing the first 4 audio bytes) immediately
-        // followed by a raw SNDC_WAVE_DATA packet whose first 4 bytes are zero padding.
-        if let Some(info) = self.pending_wave_info.take() {
-            let mut pcm = Vec::with_capacity(payload.len());
-            pcm.extend_from_slice(&info.first_four);
-            if payload.len() > 4 {
-                pcm.extend_from_slice(&payload[4..]);
-            }
-            if let Some(fmt) = self.format_at(info.format_no).cloned() {
-                self.player.play(fmt, pcm);
-            }
-            let confirm = ClientAudioOutputPdu::WaveConfirm(WaveConfirmPdu {
-                timestamp: info.timestamp,
-                block_no: info.block_no,
-            });
-            return Ok(vec![SvcMessage::from(confirm)]);
-        }
-
-        let pdu =
-            ServerAudioOutputPdu::decode(&mut ReadCursor::new(payload)).map_err(|e| decode_err!(e))?;
-        debug!(?pdu, "RDPSND server PDU received");
-
-        match pdu {
-            ServerAudioOutputPdu::AudioFormat(af) => {
-                self.negotiated_formats = select_supported_pcm_formats(&af.formats);
-                self.server_version = Some(af.version);
-
-                if let Some(primary) = self.negotiated_formats.first() {
-                    info!(
-                        formats = self.negotiated_formats.len(),
-                        rate = primary.n_samples_per_sec,
-                        channels = primary.n_channels,
-                        bits = primary.bits_per_sample,
-                        version = ?af.version,
-                        "Negotiated RDPSND PCM audio formats"
-                    );
-                } else {
-                    warn!(
-                        server_formats = af.formats.len(),
-                        "Server offered no supported uncompressed PCM audio formats"
-                    );
-                }
-
-                let client_af = ClientAudioFormatPdu {
-                    version: af.version,
-                    flags: AudioFormatFlags::ALIVE | AudioFormatFlags::VOLUME,
-                    formats: self.negotiated_formats.clone(),
-                    volume_left: 0xFFFF,
-                    volume_right: 0xFFFF,
-                    pitch: 0x0001_0000,
-                    dgram_port: 0,
-                };
-                let mut out = vec![SvcMessage::from(ClientAudioOutputPdu::AudioFormat(client_af))];
-                if af.version >= Version::V6 {
-                    out.push(SvcMessage::from(ClientAudioOutputPdu::QualityMode(
-                        QualityModePdu {
-                            quality_mode: QualityMode::High,
-                        },
-                    )));
-                }
-                Ok(out)
-            }
-            ServerAudioOutputPdu::Training(t) => {
-                let pack_size = u16::try_from(t.data.len()).unwrap_or(u16::MAX);
-                let confirm = ClientAudioOutputPdu::TrainingConfirm(TrainingConfirmPdu {
-                    timestamp: t.timestamp,
-                    pack_size,
-                });
-                Ok(vec![SvcMessage::from(confirm)])
-            }
-            ServerAudioOutputPdu::Wave2(w) => {
-                if let Some(fmt) = self.format_at(w.format_no).cloned() {
-                    self.player.play(fmt, w.data.into_owned());
-                }
-                let confirm = ClientAudioOutputPdu::WaveConfirm(WaveConfirmPdu {
-                    timestamp: w.timestamp,
-                    block_no: w.block_no,
-                });
-                Ok(vec![SvcMessage::from(confirm)])
-            }
-            ServerAudioOutputPdu::Wave(w) => {
-                if w.data.len() == 4 {
-                    self.pending_wave_info = Some(PendingWaveInfo {
-                        timestamp: w.timestamp,
-                        format_no: w.format_no,
-                        block_no: w.block_no,
-                        first_four: [w.data[0], w.data[1], w.data[2], w.data[3]],
-                    });
-                    Ok(vec![])
-                } else {
-                    if let Some(fmt) = self.format_at(w.format_no).cloned() {
-                        self.player.play(fmt, w.data.into_owned());
-                    }
-                    let confirm = ClientAudioOutputPdu::WaveConfirm(WaveConfirmPdu {
-                        timestamp: w.timestamp,
-                        block_no: w.block_no,
-                    });
-                    Ok(vec![SvcMessage::from(confirm)])
-                }
-            }
-            ServerAudioOutputPdu::Volume(v) => {
-                self.player.set_volume(v.volume_left, v.volume_right);
-                Ok(vec![])
-            }
-            ServerAudioOutputPdu::Close => {
-                self.pending_wave_info = None;
-                self.player.close();
-                Ok(vec![])
-            }
-            ServerAudioOutputPdu::Pitch(_)
-            | ServerAudioOutputPdu::CryptKey(_)
-            | ServerAudioOutputPdu::WaveEncrypt(_) => Ok(vec![]),
-        }
-    }
-}
-
-impl Drop for WinAudioRdpsndChannel {
-    fn drop(&mut self) {
-        self.player.close();
+        let replies = self
+            .engine
+            .process_bytes(payload)
+            .into_iter()
+            .map(|b| SvcMessage::from(RawRdpsndPdu(b)))
+            .collect();
+        Ok(replies)
     }
 }
 
 impl SvcClientProcessor for WinAudioRdpsndChannel {}
 
+impl Drop for WinAudioRdpsndChannel {
+    fn drop(&mut self) {
+        self.engine.close();
+    }
+}
+
+/// Dynamic Virtual Channel (`AUDIO_PLAYBACK_DVC`) RDPSND handler preferred by modern
+/// Windows 10/11 and Server 2016+ hosts over `DRDYNVC`.
+#[derive(Debug)]
+pub struct WinAudioPlaybackDvc {
+    engine: RdpsndEngine,
+}
+
+impl WinAudioPlaybackDvc {
+    pub const CHANNEL_NAME: &'static str = "AUDIO_PLAYBACK_DVC";
+
+    pub fn with_player(player: Arc<AudioPlayer>) -> Self {
+        Self {
+            engine: RdpsndEngine::new("DVC:AUDIO_PLAYBACK", player),
+        }
+    }
+}
+
+impl AsAny for WinAudioPlaybackDvc {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl DvcProcessor for WinAudioPlaybackDvc {
+    fn channel_name(&self) -> &str {
+        Self::CHANNEL_NAME
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        info!(channel_id, "AUDIO_PLAYBACK_DVC dynamic channel opened");
+        self.engine.player.log_milestone(&format!(
+            "[DVC:AUDIO_PLAYBACK] opened channel_id={channel_id}"
+        ));
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let replies = self
+            .engine
+            .process_bytes(payload)
+            .into_iter()
+            .map(|b| Box::new(RawRdpsndPdu(b)) as DvcMessage)
+            .collect();
+        Ok(replies)
+    }
+
+    fn close(&mut self, _channel_id: u32) {
+        self.engine.close();
+    }
+}
+
+impl DvcClientProcessor for WinAudioPlaybackDvc {}
+
+impl Drop for WinAudioPlaybackDvc {
+    fn drop(&mut self) {
+        self.engine.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironrdp::core::{Encode as _, WriteCursor};
-    use ironrdp::rdpsnd::pdu::{ServerAudioFormatPdu, TrainingPdu, VolumePdu, Wave2Pdu};
-    use std::borrow::Cow;
 
-    fn pcm_fmt(rate: u32, ch: u16, bits: u16) -> AudioFormat {
+    fn pcm_fmt(rate: u32, ch: u16, bits: u16) -> PcmAudioFormat {
         let block_align = ch * (bits / 8);
-        AudioFormat {
-            format: WaveFormat::PCM,
+        PcmAudioFormat {
+            format_tag: WAVE_FORMAT_PCM_TAG,
             n_channels: ch,
             n_samples_per_sec: rate,
             n_avg_bytes_per_sec: rate * u32::from(block_align),
             n_block_align: block_align,
             bits_per_sample: bits,
-            data: None,
+            extra_data: Vec::new(),
         }
     }
 
-    fn encode_server_pdu(pdu: &ServerAudioOutputPdu<'_>) -> Vec<u8> {
-        let mut buf = vec![0u8; pdu.size()];
-        let mut cursor = WriteCursor::new(&mut buf);
-        pdu.encode(&mut cursor).expect("encode server rdpsnd pdu");
-        buf
+    fn build_server_formats_pdu(version: u16, formats: &[PcmAudioFormat]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_le_bytes()); // dwFlags
+        body.extend_from_slice(&0_u32.to_le_bytes()); // dwVolume
+        body.extend_from_slice(&0_u32.to_le_bytes()); // dwPitch
+        body.extend_from_slice(&0_u16.to_le_bytes()); // wDGramPort
+        body.extend_from_slice(&(formats.len() as u16).to_le_bytes()); // wNumberOfFormats
+        body.push(0); // cLastBlockConfirmed
+        body.extend_from_slice(&version.to_le_bytes()); // wVersion
+        body.push(0); // bPad
+        for fmt in formats {
+            fmt.encode_wire(&mut body);
+        }
+        wrap_sndprolog(SNDC_FORMATS, &body)
     }
 
     #[test]
     fn selects_and_prioritizes_pcm_formats_deterministically() {
-        let adpcm = AudioFormat {
-            format: WaveFormat::ADPCM,
+        let adpcm = PcmAudioFormat {
+            format_tag: 0x0002,
             n_channels: 2,
             n_samples_per_sec: 44_100,
             n_avg_bytes_per_sec: 44_100,
             n_block_align: 512,
             bits_per_sample: 4,
-            data: None,
+            extra_data: Vec::new(),
+        };
+        let mut extensible_extra = vec![0u8; 22];
+        extensible_extra[6..22].copy_from_slice(&KSDATAFORMAT_SUBTYPE_PCM);
+        let extensible_48k = PcmAudioFormat {
+            format_tag: WAVE_FORMAT_EXTENSIBLE_TAG,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 192_000,
+            n_block_align: 4,
+            bits_per_sample: 16,
+            extra_data: extensible_extra,
         };
         let mono_22k = pcm_fmt(22_050, 1, 16);
         let stereo_44k = pcm_fmt(44_100, 2, 16);
@@ -605,60 +1014,84 @@ mod tests {
 
         let selected = select_supported_pcm_formats(&[
             adpcm,
+            extensible_48k.clone(),
             mono_22k.clone(),
             stereo_44k.clone(),
             stereo_48k.clone(),
             stereo_48k.clone(),
         ]);
 
-        assert_eq!(selected.len(), 3);
+        assert_eq!(selected.len(), 4);
         assert_eq!(selected[0], stereo_48k);
         assert_eq!(selected[1], stereo_44k);
         assert_eq!(selected[2], mono_22k);
+        assert_eq!(selected[3], extensible_48k);
     }
 
     #[test]
-    fn rdpsnd_channel_negotiates_trains_and_confirms_wave2() {
-        let mut chan = WinAudioRdpsndChannel::new_for_test();
+    fn rdpsnd_engine_echoes_exact_training_pack_size_and_handles_v9_and_wave2() {
+        let mut engine = RdpsndEngine::new("test", Arc::new(AudioPlayer::silent_for_test()));
 
-        let server_af = ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
-            version: Version::V8,
-            formats: vec![pcm_fmt(44_100, 2, 16), pcm_fmt(48_000, 2, 16)],
-        });
-        let reply = chan
-            .process(&encode_server_pdu(&server_af))
-            .expect("process server AudioFormat");
-        assert_eq!(reply.len(), 2);
+        // Server advertises wVersion = 9 (which ironrdp-rdpsnd used to reject)
+        let server_af = build_server_formats_pdu(9, &[pcm_fmt(44_100, 2, 16), pcm_fmt(48_000, 2, 16)]);
+        let replies = engine.process_bytes(&server_af);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0][0], SNDC_FORMATS);
+        // Client wVersion clamped to 8 and ALIVE|VOLUME flags set
+        assert_eq!(u16::from_le_bytes([replies[0][21], replies[0][22]]), 8);
+        assert_eq!(
+            u32::from_le_bytes([replies[0][4], replies[0][5], replies[0][6], replies[0][7]]),
+            TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME
+        );
+        // Second reply is HIGH_QUALITY SNDQUALITYMODE
+        assert_eq!(replies[1], vec![SNDC_QUALITYMODE, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
-        let train = ServerAudioOutputPdu::Training(TrainingPdu {
-            timestamp: 123,
-            data: vec![0xAA; 16],
-        });
-        let train_reply = chan
-            .process(&encode_server_pdu(&train))
-            .expect("process training");
+        // Server sends SNDC_TRAINING with raw wPackSize = 1024 and 1016 dummy bytes
+        let mut train_body = Vec::with_capacity(1020);
+        train_body.extend_from_slice(&0x1234_u16.to_le_bytes());
+        train_body.extend_from_slice(&1024_u16.to_le_bytes());
+        train_body.resize(1020, 0xAB);
+        let train_pdu = wrap_sndprolog(SNDC_TRAINING, &train_body);
+        let train_reply = engine.process_bytes(&train_pdu);
         assert_eq!(train_reply.len(), 1);
+        assert_eq!(train_reply[0][0], SNDC_TRAINING);
+        assert_eq!(u16::from_le_bytes([train_reply[0][4], train_reply[0][5]]), 0x1234);
+        assert_eq!(u16::from_le_bytes([train_reply[0][6], train_reply[0][7]]), 1024);
 
-        let wave2 = ServerAudioOutputPdu::Wave2(Wave2Pdu {
-            timestamp: 456,
-            format_no: 0,
-            block_no: 7,
-            audio_timestamp: 999,
-            data: Cow::Borrowed(&[0u8; 64]),
-        });
-        let wave_reply = chan
-            .process(&encode_server_pdu(&wave2))
-            .expect("process wave2");
+        // Server sends SNDC_WAVE2
+        let mut wave2_body = Vec::with_capacity(76);
+        wave2_body.extend_from_slice(&0x0456_u16.to_le_bytes()); // wTimeStamp
+        wave2_body.extend_from_slice(&0_u16.to_le_bytes()); // wFormatNo
+        wave2_body.push(7); // cBlockNo
+        wave2_body.extend_from_slice(&[0u8; 3]); // bPad
+        wave2_body.extend_from_slice(&999_u32.to_le_bytes()); // dwAudioTimestamp
+        wave2_body.resize(76, 0x00);
+        let wave_reply = engine.process_bytes(&wrap_sndprolog(SNDC_WAVE2, &wave2_body));
         assert_eq!(wave_reply.len(), 1);
+        assert_eq!(wave_reply[0][0], SNDC_WAVECONFIRM);
+        assert_eq!(u16::from_le_bytes([wave_reply[0][4], wave_reply[0][5]]), 0x0456);
+        assert_eq!(wave_reply[0][6], 7);
+    }
 
-        let vol = ServerAudioOutputPdu::Volume(VolumePdu {
-            volume_left: 0x8000,
-            volume_right: 0x8000,
-        });
-        assert!(chan.process(&encode_server_pdu(&vol)).expect("volume").is_empty());
-        assert!(chan
-            .process(&encode_server_pdu(&ServerAudioOutputPdu::Close))
-            .expect("close")
-            .is_empty());
+    #[test]
+    fn rdpsnd_engine_handles_two_packet_legacy_sndc_wave() {
+        let mut chan = WinAudioRdpsndChannel::new_for_test();
+        let af = build_server_formats_pdu(6, &[pcm_fmt(48_000, 2, 16)]);
+        assert_eq!(chan.process(&af).expect("formats").len(), 2);
+
+        // Packet 1: 16-byte SNDC_WAVE (WaveInfo with first 4 audio bytes [1,2,3,4])
+        let mut wave_info = [0u8; 16];
+        wave_info[0] = SNDC_WAVE;
+        wave_info[2..4].copy_from_slice(&12_u16.to_le_bytes());
+        wave_info[4..6].copy_from_slice(&0x0077_u16.to_le_bytes()); // timestamp
+        wave_info[6..8].copy_from_slice(&0_u16.to_le_bytes()); // format_no
+        wave_info[8] = 19; // block_no
+        wave_info[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        assert!(chan.process(&wave_info).expect("wave info").is_empty());
+
+        // Packet 2: raw continuation chunk (4 zero padding bytes + remaining samples)
+        let cont = [0u8, 0, 0, 0, 5, 6, 7, 8];
+        let reply = chan.process(&cont).expect("wave continuation");
+        assert_eq!(reply.len(), 1);
     }
 }

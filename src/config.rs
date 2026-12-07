@@ -213,7 +213,7 @@ impl Default for LocalResourcesConfig {
             redirect_drive: false,
             drive_name: "LocalShare".to_owned(),
             drive_path: String::new(),
-            audio_mode: AudioMode::DoNotPlay,
+            audio_mode: AudioMode::PlayLocal,
             dynamic_resize: true,
         }
     }
