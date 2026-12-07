@@ -22,6 +22,7 @@ use tracing::info;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
+use crate::audio::WinAudioRdpsndChannel;
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
 use crate::error::{RdpClientError, Result};
@@ -135,10 +136,11 @@ pub async fn connect_rdp(
         }
     }
 
-    // Optional RDPDR (local folder/drive redirection) + required RDPSND companion channel
-    let needs_rdpsnd =
-        cfg.resources.redirect_drive || cfg.resources.audio_mode == AudioMode::PlayLocal;
-    if needs_rdpsnd {
+    // Optional RDPSND (local audio playback) + RDPDR (local folder/drive redirection, which requires RDPSND)
+    if cfg.resources.audio_mode == AudioMode::PlayLocal {
+        connector = connector.with_static_channel(WinAudioRdpsndChannel::new());
+        info!("enabled RDPSND native local audio playback channel");
+    } else if cfg.resources.redirect_drive {
         connector = connector.with_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
     }
     if cfg.resources.redirect_drive {

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-07
+
+### Fixed
+- **Remote Audio Playback (`RDPSND` → Windows `waveOut`) (`src/audio.rs`, `src/connector.rs`, `Cargo.toml`)**:
+  - Replaced `NoopRdpsndBackend` (which previously caused Windows to show `Remote Audio` as the output device while silently discarding all sound packets) with a complete pure-Rust `WinAudioRdpsndChannel` implementation backed by Win32 `winmm` `waveOut` (`Win32_Media_Audio`).
+  - Added deterministic PCM format negotiation (`select_supported_pcm_formats`) prioritizing 16-bit stereo `48 kHz` / `44.1 kHz` PCM instead of `HashSet`-randomized format ordering, plus both `Wave2` (>= v8) and legacy two-part `WaveInfo` + data stream support, `Volume` control (`waveOutSetVolume`), and an anti-drift ~500 ms queue cap on a dedicated non-blocking `"rdpsnd-audio"` OS playback thread.
+
 ## [0.14.2] - 2026-12-07
 
 ### Fixed
