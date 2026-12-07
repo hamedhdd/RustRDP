@@ -1932,6 +1932,23 @@ impl RdpClientApp {
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
+            } else if self.store.present_mode == PresentModePreference::Mailbox
+                && matches!(
+                    self.store.renderer_preference,
+                    RendererPreference::Auto
+                        | RendererPreference::Dx12
+                        | RendererPreference::Dx12Warp
+                        | RendererPreference::OpenGlWgpu
+                )
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "DirectX 12 and OpenGL ES do not support Mailbox; Auto · No VSync will be used automatically (switch backend to Vulkan for Mailbox).",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
             }
 
             // Show immediate Apply & restart action whenever saved choice differs from running backend

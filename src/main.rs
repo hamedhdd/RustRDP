@@ -62,7 +62,7 @@ fn install_crash_reporter() {
     }));
 }
 
-fn report_fatal_error(message: &str) {
+pub(crate) fn report_fatal_error(message: &str) {
     // Persist error to %APPDATA%\rust-rdp-client\last_error.log (or ~/.config/...)
     if let Some(mut path) = storage::profiles_path() {
         path.set_file_name("last_error.log");

@@ -16,6 +16,7 @@ use crate::storage;
 const RENDERER_ENV: &str = "RUSTRDP_RENDERER";
 const FALLBACK_RETRY_ENV: &str = "RUSTRDP_FALLBACK_RETRIED";
 const FALLBACK_REASON_ENV: &str = "RUSTRDP_FALLBACK_REASON";
+const PRESENT_FALLBACK_ENV: &str = "RUSTRDP_PRESENT_FALLBACK";
 
 /// User- or environment-configurable rendering backend preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -124,17 +125,42 @@ impl PresentModePreference {
         match self {
             Self::AutoNoVsync => "Auto · No VSync (lowest latency)",
             Self::Immediate => "Immediate (uncapped)",
-            Self::Mailbox => "Mailbox (triple-buffered)",
+            Self::Mailbox => "Mailbox (triple-buffered · Vulkan)",
             Self::AutoVsync => "VSync · FIFO (tear-free)",
         }
     }
 
-    pub fn to_wgpu_present_mode(self) -> wgpu::PresentMode {
-        match self {
-            Self::AutoNoVsync => wgpu::PresentMode::AutoNoVsync,
-            Self::Immediate => wgpu::PresentMode::Immediate,
-            Self::Mailbox => wgpu::PresentMode::Mailbox,
-            Self::AutoVsync => wgpu::PresentMode::AutoVsync,
+    /// Resolves a safe `wgpu::PresentMode` for the concrete GPU backend so `Surface::configure`
+    /// never panics with an unsupported present-mode validation error (for example, DirectX 12
+    /// DXGI surfaces only advertise `[Fifo, Immediate]`, never `Mailbox`).
+    ///
+    /// Returns `(resolved_mode, optional_notice)`.
+    pub fn resolve_for_wgpu_backend(
+        self,
+        backend: wgpu::Backend,
+    ) -> (wgpu::PresentMode, Option<String>) {
+        match (self, backend) {
+            (Self::AutoNoVsync, _) => (wgpu::PresentMode::AutoNoVsync, None),
+            (Self::AutoVsync, _) => (wgpu::PresentMode::AutoVsync, None),
+            (Self::Immediate, wgpu::Backend::Gl) => (
+                wgpu::PresentMode::AutoNoVsync,
+                Some("Immediate is not guaranteed on OpenGL ES; using Auto · No VSync.".to_owned()),
+            ),
+            (Self::Immediate, wgpu::Backend::Dx12) => {
+                // `AutoNoVsync` selects `Immediate` automatically on DX12 when supported
+                // and falls back safely to `Fifo` on WARP / RDP surfaces.
+                (wgpu::PresentMode::AutoNoVsync, None)
+            }
+            (Self::Immediate, _) => (wgpu::PresentMode::Immediate, None),
+            (Self::Mailbox, wgpu::Backend::Vulkan | wgpu::Backend::Metal) => {
+                (wgpu::PresentMode::Mailbox, None)
+            }
+            (Self::Mailbox, other) => (
+                wgpu::PresentMode::AutoNoVsync,
+                Some(format!(
+                    "Mailbox present mode is not supported on {other:?} (only Vulkan); using Auto · No VSync."
+                )),
+            ),
         }
     }
 
@@ -413,8 +439,43 @@ pub fn restart_current_process() -> std::io::Result<()> {
         .env_remove(RENDERER_ENV)
         .env_remove(FALLBACK_RETRY_ENV)
         .env_remove(FALLBACK_REASON_ENV)
+        .env_remove(PRESENT_FALLBACK_ENV)
         .spawn()?;
     Ok(())
+}
+
+/// Relaunches once on the same renderer with `AutoNoVsync` if a GPU driver rejects a requested
+/// explicit present mode (such as `Mailbox` or `Immediate`) during `Surface::configure`.
+fn try_relaunch_with_safe_present_mode(reason: &str) -> bool {
+    if std::env::var_os(PRESENT_FALLBACK_ENV).is_some() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let forwarded_args: Vec<_> = std::env::args_os().skip(1).collect();
+    match std::process::Command::new(exe)
+        .args(forwarded_args)
+        .env(PRESENT_FALLBACK_ENV, "1")
+        .env(FALLBACK_REASON_ENV, reason)
+        .spawn()
+    {
+        Ok(_) => true,
+        Err(err) => {
+            warn!(error = %err, "Failed to relaunch with safe present mode");
+            false
+        }
+    }
+}
+
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected graphics panic".to_owned()
+    }
 }
 
 /// Relaunches the current executable in pure CPU Direct GDI mode once if `eframe`
@@ -447,7 +508,11 @@ fn try_relaunch_in_software_mode(reason: &str) -> bool {
 pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
     let saved_store = storage::load_profiles();
     let preference = RendererPreference::from_env_opt().unwrap_or(saved_store.renderer_preference);
-    let present_mode = saved_store.present_mode;
+    let present_mode = if std::env::var_os(PRESENT_FALLBACK_ENV).is_some() {
+        PresentModePreference::AutoNoVsync
+    } else {
+        saved_store.present_mode
+    };
     let remote_session = is_windows_remote_session();
     let detected_adapters = list_detected_adapters();
     let mut startup_notice = std::env::var(FALLBACK_REASON_ENV).ok();
@@ -465,31 +530,46 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
             let app_args = args.clone();
             let adapters_clone = detected_adapters.clone();
             let notice_clone = startup_notice.clone();
-            match eframe::run_native(
-                "RustRDP",
-                options,
-                Box::new(move |cc| {
-                    let gl_name = cc
-                        .gl
-                        .as_ref()
-                        .map(|gl| unsafe { gl.get_parameter_string(eframe::glow::RENDERER) })
-                        .filter(|s| !s.trim().is_empty());
-                    let label = match gl_name {
-                        Some(name) => format!("OpenGL (glow) · {name}"),
-                        None => "OpenGL (glow)".to_owned(),
-                    };
-                    let info = RuntimeGraphicsInfo {
-                        active_backend_label: label,
-                        active_renderer_pref: preference,
-                        active_present_mode: present_mode,
-                        detected_adapters: adapters_clone,
-                        startup_notice: notice_clone,
-                    };
-                    Ok(Box::new(RdpClientApp::new(&app_args, info)))
-                }),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
+
+            struct SuppressGuard;
+            impl Drop for SuppressGuard {
+                fn drop(&mut self) {
+                    crate::SUPPRESS_CRASH_DIALOG
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            crate::SUPPRESS_CRASH_DIALOG.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _suppress_guard = SuppressGuard;
+            let run_outcome = panic::catch_unwind(AssertUnwindSafe(move || {
+                eframe::run_native(
+                    "RustRDP",
+                    options,
+                    Box::new(move |cc| {
+                        let gl_name = cc
+                            .gl
+                            .as_ref()
+                            .map(|gl| unsafe { gl.get_parameter_string(eframe::glow::RENDERER) })
+                            .filter(|s| !s.trim().is_empty());
+                        let label = match gl_name {
+                            Some(name) => format!("OpenGL (glow) · {name}"),
+                            None => "OpenGL (glow)".to_owned(),
+                        };
+                        let info = RuntimeGraphicsInfo {
+                            active_backend_label: label,
+                            active_renderer_pref: preference,
+                            active_present_mode: present_mode,
+                            detected_adapters: adapters_clone,
+                            startup_notice: notice_clone,
+                        };
+                        Ok(Box::new(RdpClientApp::new(&app_args, info)))
+                    }),
+                )
+            }));
+            drop(_suppress_guard);
+
+            match run_outcome {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => {
                     let reason = format!(
                         "OpenGL (glow) could not initialize ({err}); switched to CPU Direct GDI."
                     );
@@ -499,6 +579,18 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
                     }
                     return Err(RdpClientError::Window(err.to_string()));
                 }
+                Err(panic_payload) => {
+                    let pmsg = extract_panic_message(&*panic_payload);
+                    let reason = format!(
+                        "OpenGL (glow) driver failed ({pmsg}); switched to CPU Direct GDI."
+                    );
+                    warn!(panic = %pmsg, "OpenGL (glow) panicked");
+                    if try_relaunch_in_software_mode(&reason) {
+                        return Ok(());
+                    }
+                    crate::report_fatal_error(&reason);
+                    return Err(RdpClientError::Window(reason));
+                }
             }
         }
         RendererPreference::Auto
@@ -507,11 +599,16 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
         | RendererPreference::Vulkan
         | RendererPreference::OpenGlWgpu => {
             if let Some((existing, backend_label)) = probe_wgpu_setup(preference, remote_session) {
+                let adapter_backend = existing.adapter.get_info().backend;
+                let (wgpu_present_mode, present_notice) =
+                    present_mode.resolve_for_wgpu_backend(adapter_backend);
+                let combined_notice = startup_notice.clone().or(present_notice);
+
                 let options = eframe::NativeOptions {
                     viewport: main_viewport_builder(),
                     renderer: eframe::Renderer::Wgpu,
                     wgpu_options: WgpuConfiguration {
-                        present_mode: present_mode.to_wgpu_present_mode(),
+                        present_mode: wgpu_present_mode,
                         desired_maximum_frame_latency: Some(1),
                         wgpu_setup: WgpuSetup::Existing(existing),
                         ..Default::default()
@@ -525,15 +622,30 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
                     active_renderer_pref: preference,
                     active_present_mode: present_mode,
                     detected_adapters: detected_adapters.clone(),
-                    startup_notice: startup_notice.clone(),
+                    startup_notice: combined_notice,
                 };
-                match eframe::run_native(
-                    "RustRDP",
-                    options,
-                    Box::new(move |_cc| Ok(Box::new(RdpClientApp::new(&app_args, info)))),
-                ) {
-                    Ok(()) => return Ok(()),
-                    Err(err) => {
+
+                struct SuppressGuard;
+                impl Drop for SuppressGuard {
+                    fn drop(&mut self) {
+                        crate::SUPPRESS_CRASH_DIALOG
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                crate::SUPPRESS_CRASH_DIALOG.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _suppress_guard = SuppressGuard;
+                let run_outcome = panic::catch_unwind(AssertUnwindSafe(move || {
+                    eframe::run_native(
+                        "RustRDP",
+                        options,
+                        Box::new(move |_cc| Ok(Box::new(RdpClientApp::new(&app_args, info)))),
+                    )
+                }));
+                drop(_suppress_guard);
+
+                match run_outcome {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(err)) => {
                         let reason = format!(
                             "{} could not initialize surface ({err}); switched to CPU Direct GDI.",
                             preference.label()
@@ -547,6 +659,38 @@ pub fn run_gui_with_fallback(args: CliArgs) -> Result<()> {
                             return Ok(());
                         }
                         return Err(RdpClientError::Window(err.to_string()));
+                    }
+                    Err(panic_payload) => {
+                        let pmsg = extract_panic_message(&*panic_payload);
+                        warn!(
+                            panic = %pmsg,
+                            backend = %backend_label,
+                            "wgpu panicked during run_native"
+                        );
+                        let is_present_err = pmsg.contains("present mode")
+                            || pmsg.contains("PresentMode")
+                            || pmsg.contains("Surface::configure");
+                        if is_present_err && present_mode != PresentModePreference::AutoNoVsync {
+                            let reason = format!(
+                                "\"{}\" is not supported by {} surface; using Auto · No VSync.",
+                                present_mode.label(),
+                                backend_label
+                            );
+                            if try_relaunch_with_safe_present_mode(&reason) {
+                                return Ok(());
+                            }
+                        }
+                        let reason = format!(
+                            "{} encountered a graphics error; switched to CPU Direct GDI.",
+                            preference.label()
+                        );
+                        if try_relaunch_in_software_mode(&reason) {
+                            return Ok(());
+                        }
+                        crate::report_fatal_error(&format!(
+                            "RustRDP encountered an unexpected error:\n\n{pmsg}"
+                        ));
+                        return Err(RdpClientError::Window(pmsg));
                     }
                 }
             } else if preference != RendererPreference::Auto {
@@ -645,5 +789,23 @@ mod tests {
                 "Windows build must enable OpenGL ES wgpu backend"
             );
         }
+    }
+
+    #[test]
+    fn mailbox_resolves_safely_on_dx12_and_stays_mailbox_on_vulkan() {
+        let (dx12_mode, dx12_notice) =
+            PresentModePreference::Mailbox.resolve_for_wgpu_backend(wgpu::Backend::Dx12);
+        assert_eq!(dx12_mode, wgpu::PresentMode::AutoNoVsync);
+        assert!(dx12_notice.is_some());
+
+        let (vk_mode, vk_notice) =
+            PresentModePreference::Mailbox.resolve_for_wgpu_backend(wgpu::Backend::Vulkan);
+        assert_eq!(vk_mode, wgpu::PresentMode::Mailbox);
+        assert!(vk_notice.is_none());
+
+        let (gl_mode, gl_notice) =
+            PresentModePreference::Immediate.resolve_for_wgpu_backend(wgpu::Backend::Gl);
+        assert_eq!(gl_mode, wgpu::PresentMode::AutoNoVsync);
+        assert!(gl_notice.is_some());
     }
 }

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-07
+
+### Fixed
+- **Prevent `Surface::configure` PresentMode Validation Panic (`src/graphics.rs`, `src/gui.rs`, `src/main.rs`)**:
+  - Added `PresentModePreference::resolve_for_wgpu_backend` so DirectX 12 (whose DXGI swapchains only support `[Fifo, Immediate]`) and OpenGL ES automatically map `Mailbox` (and unsupported `Immediate`) safely to `wgpu::PresentMode::AutoNoVsync` with an informative notice instead of crashing on `Surface::configure`.
+  - Wrapped `eframe::run_native` in `panic::catch_unwind` with automatic safe recovery: if a specific Vulkan/OpenGL driver rejects a requested present mode or panics during surface creation, RustRDP automatically recovers with `Auto · No VSync` (or CPU Direct GDI) instead of crash-looping.
+
 ## [0.14.0] - 2026-12-07
 
 ### Added
