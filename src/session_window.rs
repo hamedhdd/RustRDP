@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect,
-    RichText, Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, Rect, RichText,
+    Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
+    ViewportCommand, ViewportId,
 };
 use ironrdp::input::Scancode;
 use tokio::sync::mpsc;
@@ -19,9 +19,10 @@ use crate::config::{RdpConfig, SecurityMode};
 use crate::error::{ConnectionErrorCategory, ConnectionErrorInfo};
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
-use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
+use crate::renderer::{PendingColorImage, SharedFramebuffer};
 use crate::session::SessionCommand;
 use crate::software_host::DirectBlitTarget;
+use crate::telemetry::SessionTelemetry;
 use crate::theme::{
     ACCENT, ACCENT_TEXT, CARD_BG, CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT,
     LAYER_BG, LIVE_GREEN, MICA_RAIL, STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED,
@@ -109,10 +110,10 @@ pub struct ActiveSessionWindow {
     pub renderer_label: String,
     pub direct_blit_mode: bool,
     pub direct_blit_target: Option<DirectBlitTarget>,
+    pub telemetry: Arc<SessionTelemetry>,
     pub pending_outcome: SessionViewportOutcome,
 
     rdp_texture: Option<TextureHandle>,
-    upload_scratch: Vec<u8>,
     translator: InputTranslator,
     prev_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u16, u16)>,
@@ -155,6 +156,7 @@ impl ActiveSessionWindow {
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         framebuffer: Arc<SharedFramebuffer>,
         event_rx: mpsc::UnboundedReceiver<SessionEvent>,
+        telemetry: Arc<SessionTelemetry>,
     ) -> Self {
         let viewport_id = ViewportId::from_hash_of(("rdp_session_window", session_seq));
         let codec_label = if session_config.experience.remotefx {
@@ -187,9 +189,9 @@ impl ActiveSessionWindow {
             renderer_label: String::new(),
             direct_blit_mode: false,
             direct_blit_target: None,
+            telemetry,
             pending_outcome: SessionViewportOutcome::KeepOpen,
             rdp_texture: None,
-            upload_scratch: Vec::new(),
             translator: InputTranslator::default(),
             prev_modifiers: egui::Modifiers::NONE,
             last_pointer_sent: None,
@@ -216,16 +218,18 @@ impl ActiveSessionWindow {
         }
     }
 
-    /// Replaces the session channels and framebuffer when reconnecting in-place.
+    /// Replaces the session channels, framebuffer, and telemetry when reconnecting in-place.
     pub fn attach_reconnection(
         &mut self,
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         framebuffer: Arc<SharedFramebuffer>,
         event_rx: mpsc::UnboundedReceiver<SessionEvent>,
+        telemetry: Arc<SessionTelemetry>,
     ) {
         self.cmd_tx = cmd_tx;
         self.framebuffer = framebuffer;
         self.event_rx = event_rx;
+        self.telemetry = telemetry;
         self.pending_outcome = SessionViewportOutcome::KeepOpen;
         self.status = SessionWindowStatus::Connecting;
     }
@@ -258,6 +262,15 @@ impl ActiveSessionWindow {
             Some(rtt) if rtt < 200 => (2, "Fair", amber),
             Some(_) => (1, "High latency", ERR_TEXT),
             None => (4, "Connected", LIVE_GREEN),
+        }
+    }
+
+    fn live_codec_label(&self) -> String {
+        let detected = self.telemetry.graphics_codec();
+        if detected.is_empty() {
+            self.codec_label.clone()
+        } else {
+            detected
         }
     }
 
@@ -1316,13 +1329,15 @@ impl ActiveSessionWindow {
     ) {
         let fps = self.current_fps();
         let (bars, quality_label, quality_color) = self.connection_quality();
+        let codec = self.live_codec_label();
+        let audio = self.telemetry.audio_status();
         let rtt_suffix = self
             .connect_rtt_ms
             .map(|ms| format!(" ({ms} ms)"))
             .unwrap_or_default();
         let quality_tooltip = format!(
-            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {}\nClick for connection details",
-            self.desktop_width, self.desktop_height, self.codec_label
+            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {codec}\nAudio: {audio}\nClick for connection details",
+            self.desktop_width, self.desktop_height
         );
         let mut signal_anchor: Option<Pos2> = None;
 
@@ -1356,10 +1371,11 @@ impl ActiveSessionWindow {
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(4.0);
+            let live_codec = self.live_codec_label();
             ui.label(
                 RichText::new(format!(
                     "{}×{} · {} fps · {}",
-                    self.desktop_width, self.desktop_height, fps, self.codec_label
+                    self.desktop_width, self.desktop_height, fps, live_codec
                 ))
                 .font(FontId::new(11.5, FontFamily::Monospace))
                 .color(TEXT_MUTED),
@@ -1463,17 +1479,16 @@ impl ActiveSessionWindow {
         };
 
         // Upload at most ONE coalesced dirty-rect or full frame per VSync.
-        // RDP framebuffers are always 100% opaque (A=255), so `from_rgba_premultiplied`
-        // skips expensive per-pixel sRGB/alpha premultiplication on CPU.
-        match self.framebuffer.take_pending_upload(&mut self.upload_scratch) {
-            PendingGpuUpload::Full { width, height } => {
+        // Single-pass conversion straight from SharedFramebuffer avoids scratch copies.
+        match self.framebuffer.take_pending_color_image() {
+            PendingColorImage::Full {
+                width,
+                height,
+                image,
+            } => {
                 self.frame_timestamps.push_back(Instant::now());
                 self.desktop_width = width;
                 self.desktop_height = height;
-                let image = ColorImage::from_rgba_premultiplied(
-                    [usize::from(width), usize::from(height)],
-                    &self.upload_scratch,
-                );
                 match self.rdp_texture.as_mut() {
                     Some(tex) => tex.set(image, tex_opts),
                     None => {
@@ -1485,17 +1500,13 @@ impl ActiveSessionWindow {
                     }
                 }
             }
-            PendingGpuUpload::Partial(rect) => {
+            PendingColorImage::Partial { x, y, image } => {
                 if let Some(tex) = self.rdp_texture.as_mut() {
                     self.frame_timestamps.push_back(Instant::now());
-                    let patch = ColorImage::from_rgba_premultiplied(
-                        [rect.width, rect.height],
-                        &self.upload_scratch,
-                    );
-                    tex.set_partial([rect.x, rect.y], patch, tex_opts);
+                    tex.set_partial([x, y], image, tex_opts);
                 }
             }
-            PendingGpuUpload::None => {}
+            PendingColorImage::None => {}
         }
     }
 
@@ -1783,13 +1794,15 @@ impl ActiveSessionWindow {
 
         let fps = self.current_fps();
         let (bars, quality_label, quality_color) = self.connection_quality();
+        let codec = self.live_codec_label();
+        let audio = self.telemetry.audio_status();
         let rtt_suffix = self
             .connect_rtt_ms
             .map(|ms| format!(" ({ms} ms)"))
             .unwrap_or_default();
         let quality_tooltip = format!(
-            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {}\nClick for connection details",
-            self.desktop_width, self.desktop_height, self.codec_label
+            "Connection quality: {quality_label}{rtt_suffix}\n{}×{} · {fps} fps · {codec}\nAudio: {audio}\nClick for connection details",
+            self.desktop_width, self.desktop_height
         );
         let mut signal_anchor: Option<Pos2> = None;
 
@@ -1947,6 +1960,14 @@ impl ActiveSessionWindow {
             .connect_rtt_ms
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".to_owned());
+        let codec = self.live_codec_label();
+        let raw_audio = self.telemetry.audio_status();
+        let wave_packets = self.telemetry.wave_packets();
+        let audio_status = if wave_packets > 0 {
+            format!("{raw_audio} ({wave_packets} pkts)")
+        } else {
+            raw_audio
+        };
         let security = self.security_label();
 
         let resp = egui::Area::new(egui::Id::new(("rdp_conn_info_pop", self.viewport_id)))
@@ -1965,7 +1986,7 @@ impl ActiveSessionWindow {
                     })
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width(244.0);
+                        ui.set_width(256.0);
                         ui.horizontal(|ui| {
                             let (sig_r, _) =
                                 ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
@@ -2006,7 +2027,8 @@ impl ActiveSessionWindow {
                             true,
                         );
                         info_kv_row(ui, "Frame rate", &format!("{fps} fps"), true);
-                        info_kv_row(ui, "Codec", &self.codec_label, false);
+                        info_kv_row(ui, "Codec", &codec, false);
+                        info_kv_row(ui, "Audio", &audio_status, false);
                         info_kv_row(ui, "Security", security, false);
                         if !self.renderer_label.is_empty() {
                             let short_renderer = self

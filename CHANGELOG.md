@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-07
+
+### Added
+- **Custom `[MS-RDPEDYC]` V2 Dynamic Channel Manager (`src/dvc.rs`)**:
+  - Negotiates `CapsVersion::V2` (`0x0002`) priority classes so modern Windows 10/11 and Server 2016+ hosts open `AUDIO_PLAYBACK_DVC` and `AUDIO_PLAYBACK_LOSSY_DVC`, handles compressed ZGFX DVC PDUs (`0x06`/`0x07`), and routes display resize (`DISP`) cleanly.
+- **Live Session Telemetry & Milestone Logging (`src/telemetry.rs`, `src/session_window.rs`)**:
+  - Tracks live detected graphics codec (`RemoteFX`, `Surface 32-bit`, `RDP6 32-bit`, `RLE 16-bit`, `Raw Bitmap`) and live audio playback status (`Waiting for host`, `Active · DVC 48 kHz (pkts)`) inside the Connection Quality popover and toolbar tooltip, plus privacy-safe milestone logs in `%APPDATA%\RustRDP\session.log`.
+- **16-bit Color RemoteFX Hint (`src/gui.rs`)**:
+  - Displays a quiet inline hint in the Profile Editor Experience tab when `High Color (16 bit)` is paired with `RemoteFX`, since Windows disables RemoteFX at 16-bit color.
+
+### Fixed
+- **Windows Remote Audio Initialization (`src/connector.rs`, `src/dvc.rs`, `src/audio.rs`)**:
+  - Registered a zero-drive companion `Rdpdr` (`NoopRdpdrBackend`) whenever `AudioMode::PlayLocal` is enabled without drive redirection, satisfying `[MS-RDPEFS]` / Windows `UmRdpService` static `rdpsnd` startup prerequisites.
+  - Added `DYNVC_CAPS_VERSION2` negotiation + `AUDIO_PLAYBACK_LOSSY_DVC` aliasing, set realistic `client_build: 19045`, and added `WAVE_FORMAT_IEEE_FLOAT` (`0x0003` / `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`) -> 16-bit PCM conversion in `src/audio.rs`.
+- **Eliminated Strip-by-Strip Video Stutter (`src/connector.rs`, `src/session.rs`, `src/renderer.rs`)**:
+  - Advertised full Windows RemoteFX capabilities (`CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC`, `RfxICapFlags::CODEC_MODE`, `EntropyBits::Rlgr3` + `EntropyBits::Rlgr1`) and tuned TCP socket buffers (`2 MB` recv / `512 KB` send, `TCP_NODELAY`) in `src/connector.rs`.
+  - Upgraded `src/session.rs` to drain up to 64 already-buffered PDUs per wakeup, skip empty `ResponseFrame` writes, coalesce `FrameMarker(Begin..End)` strips atomically into one full-frame update per frame (with a 4 ms micro-batch window for unframed BitmapUpdate strips), and coalesce writes per burst.
+  - Replaced `SharedFramebuffer::take_pending_upload` scratch-buffer copying with single-pass `take_pending_color_image` directly into `egui::ColorImage` (`src/renderer.rs`, `src/session_window.rs`).
+
 ## [0.15.1] - 2026-12-07
 
 ### Fixed

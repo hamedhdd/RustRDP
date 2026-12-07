@@ -34,6 +34,7 @@ use crate::session_window::{
 };
 use crate::software_host::DirectBlitTarget;
 use crate::storage::{self, PcProfile, ProfileStore, SortMode};
+use crate::telemetry::SessionTelemetry;
 use crate::theme::{
     configure_windows11_theme, ACCENT, ACCENT_TEXT, CARD_BG, CARD_FOOTER, CARD_FOOTER_HOVER,
     CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG, LIVE_GREEN, MICA_RAIL,
@@ -319,6 +320,10 @@ impl RdpClientApp {
         let placeholder_fb = SharedFramebuffer::new();
         let (placeholder_cmd_tx, _placeholder_cmd_rx) = mpsc::unbounded_channel();
         let (_placeholder_ev_tx, placeholder_ev_rx) = mpsc::unbounded_channel();
+        let initial_telemetry = Arc::new(SessionTelemetry::new(
+            cfg.resources.audio_mode == AudioMode::PlayLocal,
+            cfg.experience.remotefx,
+        ));
 
         let mut session_window = ActiveSessionWindow::new(
             seq,
@@ -335,6 +340,7 @@ impl RdpClientApp {
             placeholder_cmd_tx,
             placeholder_fb,
             placeholder_ev_rx,
+            initial_telemetry,
         );
         session_window.direct_blit_mode = self.direct_blit_mode;
         session_window.renderer_label = self.graphics_info.active_backend_label.clone();
@@ -373,7 +379,16 @@ impl RdpClientApp {
             (None, None)
         };
 
-        session_window.attach_reconnection(cmd_tx, framebuffer.clone(), event_rx);
+        let telemetry = Arc::new(SessionTelemetry::new(
+            cfg.resources.audio_mode == AudioMode::PlayLocal,
+            cfg.experience.remotefx,
+        ));
+        session_window.attach_reconnection(
+            cmd_tx,
+            framebuffer.clone(),
+            event_rx,
+            Arc::clone(&telemetry),
+        );
         let child_viewport_id = session_window.viewport_id;
         let repaint_ctx = ctx.clone();
         let event_ctx = ctx.clone();
@@ -408,6 +423,7 @@ impl RdpClientApp {
                         clipboard_factory,
                         trusted_fingerprint.as_deref(),
                         true,
+                        Arc::clone(&telemetry),
                     )
                     .await?;
                     let _ = inner_event_tx.send(SessionEvent::Connected {
@@ -428,7 +444,15 @@ impl RdpClientApp {
                         cfg.screenshot.clone(),
                         Some(notify_redraw),
                     ));
-                    run_active_session(connected, cmd_rx, clip_rx, clipboard_state, sink).await
+                    run_active_session(
+                        connected,
+                        cmd_rx,
+                        clip_rx,
+                        clipboard_state,
+                        sink,
+                        telemetry,
+                    )
+                    .await
                 });
 
                 match result {
@@ -1773,6 +1797,18 @@ impl RdpClientApp {
                             &mut editor.profile.experience.lossy_compression,
                             "Allow color subsampling for lower bandwidth",
                         );
+                        if editor.profile.color_depth == ColorDepth::HighColor16
+                            && editor.profile.experience.remotefx
+                        {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "16-bit color disables RemoteFX — choose 32-bit for smooth video streaming.",
+                                )
+                                .size(11.5)
+                                .color(Color32::from_rgb(245, 185, 66)),
+                            );
+                        }
                         if changed {
                             editor.profile.bandwidth = BandwidthPreset::Custom;
                         }

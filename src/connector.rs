@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,25 +10,33 @@ use ironrdp::connector::{
 };
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::DisplayControlPdu;
-use ironrdp::dvc::{DrdynvcClient, DvcMessage};
+use ironrdp::dvc::DvcMessage;
 use ironrdp::pdu::gcc::KeyboardType;
-use ironrdp::pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType};
+use ironrdp::pdu::rdp::capability_sets::{
+    client_codecs_capabilities, BitmapCodecs, CaptureFlags, CodecProperty, EntropyBits,
+    MajorPlatformType, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer, RfxICap,
+    RfxICapFlags,
+};
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
-use ironrdp::rdpdr::Rdpdr;
+use ironrdp::rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, TokioFramed};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tracing::info;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const TCP_RECV_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+const TCP_SEND_BUFFER_BYTES: u32 = 512 * 1024;
 
-use crate::audio::{AudioPlayer, WinAudioPlaybackDvc, WinAudioRdpsndChannel};
+use crate::audio::{append_audio_diag, AudioPlayer, WinAudioPlaybackDvc, WinAudioRdpsndChannel};
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
+use crate::dvc::RdpDvcManager;
 use crate::error::{RdpClientError, Result};
 use crate::network::DirectNetworkClient;
+use crate::telemetry::{session_log, SessionTelemetry};
 use crate::tls::{fingerprint_matches, upgrade_to_tls, RdpTlsStream};
 
 /// Connected RDP session transport and negotiated connection metadata.
@@ -36,6 +45,37 @@ pub struct ConnectedSession {
     pub result: ConnectionResult,
     /// Measured TCP handshake round-trip time in milliseconds.
     pub connect_rtt_ms: u32,
+}
+
+/// Builds explicit client codec capabilities so modern Windows hosts accept
+/// RemoteFX video/image tiles (`CARDP_CAPS_CAPTURE_NON_CAC`, `CODEC_MODE`, `RLGR3` + `RLGR1`)
+/// alongside optional QOI/QOIZ codecs instead of falling back to slow BitmapUpdate strips.
+pub fn build_client_codecs(remotefx: bool) -> BitmapCodecs {
+    if !remotefx {
+        return client_codecs_capabilities(&["remotefx:off"]).unwrap_or_default();
+    }
+
+    let mut codecs = client_codecs_capabilities(&[]).unwrap_or_default();
+    for codec in &mut codecs.0 {
+        if let CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(container)) =
+            &mut codec.property
+        {
+            *container = RfxClientCapsContainer {
+                capture_flags: CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC,
+                caps_data: RfxCaps(RfxCapset(vec![
+                    RfxICap {
+                        flags: RfxICapFlags::CODEC_MODE,
+                        entropy_bits: EntropyBits::Rlgr3,
+                    },
+                    RfxICap {
+                        flags: RfxICapFlags::CODEC_MODE,
+                        entropy_bits: EntropyBits::Rlgr1,
+                    },
+                ])),
+            };
+        }
+    }
+    codecs
 }
 
 /// Builds the IronRDP `Config` from validated `RdpConfig`.
@@ -55,7 +95,7 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
             password: cfg.password.clone(),
         },
         domain: cfg.domain.clone(),
-        client_build: 0,
+        client_build: 19045,
         client_name: "RustRDP".to_owned(),
         keyboard_type: KeyboardType::IbmEnhanced,
         keyboard_subtype: 0,
@@ -65,11 +105,7 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         bitmap: Some(BitmapConfig {
             lossy_compression: cfg.experience.lossy_compression,
             color_depth: cfg.color_depth.bits(),
-            codecs: if cfg.experience.remotefx {
-                client_codecs_capabilities(&[]).unwrap_or_default()
-            } else {
-                client_codecs_capabilities(&["remotefx:off"]).unwrap_or_default()
-            },
+            codecs: build_client_codecs(cfg.experience.remotefx),
         }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(), // Protocol identifier string only
@@ -98,6 +134,32 @@ fn current_platform() -> MajorPlatformType {
     }
 }
 
+async fn connect_tuned_tcp(addr: &str) -> std::io::Result<TcpStream> {
+    let resolved: Vec<SocketAddr> = lookup_host(addr).await?.collect();
+    let mut last_err = None;
+
+    for sock_addr in resolved {
+        let socket = match sock_addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }?;
+        // Enlarge OS TCP socket buffers best-effort before handshake so 1080p frames stream smoothly.
+        let _ = socket.set_recv_buffer_size(TCP_RECV_BUFFER_BYTES);
+        let _ = socket.set_send_buffer_size(TCP_SEND_BUFFER_BYTES);
+        match socket.connect(sock_addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "could not resolve target TCP address",
+        )
+    }))
+}
+
 /// Establishes a pure-Rust TCP + X.224 + TLS + CredSSP/NLA + MCS/Capabilities RDP connection
 /// with optional virtual channels (Clipboard, Local Drive, Audio, Dynamic Display Resize).
 ///
@@ -109,12 +171,13 @@ pub async fn connect_rdp(
     clipboard_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     trusted_fingerprint: Option<&str>,
     verify_cert: bool,
+    telemetry: Arc<SessionTelemetry>,
 ) -> Result<ConnectedSession> {
     let addr = cfg.socket_addr();
     info!(%addr, "connecting TCP socket to RDP server");
 
     let connect_started = Instant::now();
-    let tcp_stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+    let tcp_stream = timeout(TCP_CONNECT_TIMEOUT, connect_tuned_tcp(&addr))
         .await
         .map_err(|_| RdpClientError::Timeout("TCP connection".to_owned()))??;
     let connect_rtt_ms = connect_started
@@ -138,9 +201,10 @@ pub async fn connect_rdp(
     }
 
     // Optional RDPSND (local audio playback over static `rdpsnd` + dynamic `AUDIO_PLAYBACK_DVC`)
-    // plus RDPDR companion channel when drive redirection is enabled without local audio.
+    // Per [MS-RDPEFS] Appendix A<1> / Windows UmRdpService, `rdpdr` must ALSO be present so
+    // Windows initializes audio redirection even when drive redirection is turned off.
     let audio_player = if cfg.resources.audio_mode == AudioMode::PlayLocal {
-        let player = Arc::new(AudioPlayer::spawn_native());
+        let player = Arc::new(AudioPlayer::spawn_native(Some(Arc::clone(&telemetry))));
         connector =
             connector.with_static_channel(WinAudioRdpsndChannel::with_player(Arc::clone(&player)));
         info!("enabled RDPSND native local audio playback (static + DVC)");
@@ -160,12 +224,16 @@ pub async fn connect_rdp(
             .with_drives(Some(vec![(1, share_name.clone())]));
         connector = connector.with_static_channel(rdpdr);
         info!(share = %share_name, path = %cfg.resources.drive_path, "enabled RDPDR drive redirection");
+    } else if audio_player.is_some() {
+        let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "RustRDP".to_owned());
+        connector = connector.with_static_channel(rdpdr);
+        info!("enabled zero-drive companion RDPDR channel for Windows audio initialization");
     }
 
-    // Dynamic virtual channels (`DRDYNVC`): Display Control (`DISP`) and `AUDIO_PLAYBACK_DVC`
+    // Dynamic virtual channels (`DRDYNVC` with CapsVersion::V2): Display Control & Audio DVC
     let needs_disp = cfg.resources.dynamic_resize || cfg.monitor_layout.len() > 1;
     if needs_disp || audio_player.is_some() {
-        let mut dvc = DrdynvcClient::new();
+        let mut dvc = RdpDvcManager::new(Arc::clone(&telemetry));
         if needs_disp {
             let initial_monitors = cfg.monitor_layout.clone();
             dvc = dvc.with_dynamic_channel(DisplayControlClient::new(move |_caps| {
@@ -185,7 +253,9 @@ pub async fn connect_rdp(
             );
         }
         if let Some(player) = audio_player {
-            dvc = dvc.with_dynamic_channel(WinAudioPlaybackDvc::with_player(player));
+            dvc = dvc
+                .with_dynamic_channel(WinAudioPlaybackDvc::with_player(player))
+                .with_channel_alias("AUDIO_PLAYBACK_LOSSY_DVC", WinAudioPlaybackDvc::CHANNEL_NAME);
         }
         connector = connector.with_static_channel(dvc);
     }
@@ -239,6 +309,28 @@ pub async fn connect_rdp(
     .await
     .map_err(|_| RdpClientError::Timeout("sign-in / CredSSP authentication".to_owned()))??;
 
+    let joined_channels: Vec<String> = connection_result
+        .static_channels
+        .iter()
+        .map(|(type_id, svc)| {
+            let name = svc.channel_name();
+            let label = name.as_str().unwrap_or("<non-ascii>");
+            match connection_result
+                .static_channels
+                .get_channel_id_by_type_id(type_id)
+            {
+                Some(id) => format!("{label}#{id}"),
+                None => format!("{label}(unassigned)"),
+            }
+        })
+        .collect();
+    let channels_line = format!("Joined static channels: [{}]", joined_channels.join(", "));
+    session_log(&channels_line);
+    if cfg.resources.audio_mode == AudioMode::PlayLocal {
+        append_audio_diag(&channels_line);
+    }
+    telemetry.set_static_channels(joined_channels);
+
     info!(
         width = connection_result.desktop_size.width,
         height = connection_result.desktop_size.height,
@@ -250,4 +342,40 @@ pub async fn connect_rdp(
         result: connection_result,
         connect_rtt_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironrdp::core::{decode, encode_vec};
+    use ironrdp::pdu::rdp::capability_sets::{CodecId, CODEC_ID_REMOTEFX};
+
+    #[test]
+    fn remotefx_capabilities_include_non_cac_codec_mode_and_rlgr_entropies() {
+        let codecs = build_client_codecs(true);
+        let bytes = encode_vec(&codecs).expect("encode codecs");
+        let decoded: BitmapCodecs = decode(&bytes).expect("decode codecs");
+
+        let rfx = decoded
+            .0
+            .iter()
+            .find_map(|c| match &c.property {
+                CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(container)) => {
+                    Some((c.id, container))
+                }
+                _ => None,
+            })
+            .expect("RemoteFX codec entry present");
+
+        assert_eq!(CodecId::from_u8(rfx.0), Some(CODEC_ID_REMOTEFX));
+        assert!(rfx
+            .1
+            .capture_flags
+            .contains(CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC));
+        let icaps = &rfx.1.caps_data.0 .0;
+        assert_eq!(icaps.len(), 2);
+        assert!(icaps.iter().all(|c| c.flags.contains(RfxICapFlags::CODEC_MODE)));
+        assert!(icaps.iter().any(|c| c.entropy_bits == EntropyBits::Rlgr3));
+        assert!(icaps.iter().any(|c| c.entropy_bits == EntropyBits::Rlgr1));
+    }
 }

@@ -12,6 +12,7 @@ use ironrdp::svc::{CompressionCondition, SvcClientProcessor, SvcEncode, SvcMessa
 use tracing::{debug, info, warn};
 
 use crate::storage;
+use crate::telemetry::SessionTelemetry;
 
 // [MS-RDPEA] Server/Client Audio Output PDU message types
 const SNDC_CLOSE: u8 = 0x01;
@@ -27,6 +28,7 @@ const SNDC_QUALITYMODE: u8 = 0x0C;
 const SNDC_WAVE2: u8 = 0x0D;
 
 const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const TSSNDCAPS_ALIVE: u32 = 0x0000_0001;
 const TSSNDCAPS_VOLUME: u32 = 0x0000_0002;
@@ -36,6 +38,13 @@ const HIGH_QUALITY_MODE: u16 = 0x0002;
 /// (`00000001-0000-0010-8000-00aa00389b71`).
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+    0x71,
+];
+
+/// Little-endian Windows GUID bytes for `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`
+/// (`00000003-0000-0010-8000-00aa00389b71`).
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
     0x71,
 ];
 
@@ -66,12 +75,27 @@ impl PcmAudioFormat {
         }
     }
 
+    fn is_ieee_float(&self) -> bool {
+        match self.format_tag {
+            WAVE_FORMAT_IEEE_FLOAT_TAG => self.bits_per_sample == 32,
+            WAVE_FORMAT_EXTENSIBLE_TAG => {
+                self.bits_per_sample == 32
+                    && self.extra_data.len() >= 22
+                    && self.extra_data[6..22] == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            }
+            _ => false,
+        }
+    }
+
     fn is_supported_pcm(&self) -> bool {
         let is_pcm_tag = match self.format_tag {
             WAVE_FORMAT_PCM_TAG => true,
+            WAVE_FORMAT_IEEE_FLOAT_TAG => self.bits_per_sample == 32,
             WAVE_FORMAT_EXTENSIBLE_TAG => {
                 self.extra_data.len() >= 22
-                    && self.extra_data[6..22] == KSDATAFORMAT_SUBTYPE_PCM
+                    && (self.extra_data[6..22] == KSDATAFORMAT_SUBTYPE_PCM
+                        || (self.bits_per_sample == 32
+                            && self.extra_data[6..22] == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT))
             }
             _ => false,
         };
@@ -84,6 +108,23 @@ impl PcmAudioFormat {
             && self.n_block_align > 0
             && self.n_avg_bytes_per_sec > 0
     }
+}
+
+/// Converts little-endian 32-bit IEEE float audio samples to signed 16-bit PCM bytes.
+pub fn convert_ieee_f32_to_i16_pcm(src: &[u8]) -> Vec<u8> {
+    let sample_count = src.len() / 4;
+    let mut out = Vec::with_capacity(sample_count * 2);
+    for chunk in src.chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let clamped = if f.is_finite() {
+            f.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let s16 = (clamped * 32_767.0).round() as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
 }
 
 /// Filters server-advertised `AUDIO_FORMAT` entries down to uncompressed PCM
@@ -111,10 +152,11 @@ pub fn select_supported_pcm_formats(server_formats: &[PcmAudioFormat]) -> Vec<Pc
 }
 
 fn pcm_preference_score(af: &PcmAudioFormat) -> u32 {
-    let tag_score = if af.format_tag == WAVE_FORMAT_PCM_TAG {
-        1000
-    } else {
-        500
+    let tag_score = match af.format_tag {
+        WAVE_FORMAT_PCM_TAG => 1000,
+        WAVE_FORMAT_EXTENSIBLE_TAG if !af.is_ieee_float() => 600,
+        WAVE_FORMAT_IEEE_FLOAT_TAG => 400,
+        _ => 300,
     };
     let bit_score = match af.bits_per_sample {
         16 => 400,
@@ -173,7 +215,7 @@ fn reset_audio_diag_log() {
     }
 }
 
-fn append_audio_diag(msg: &str) {
+pub fn append_audio_diag(msg: &str) {
     if let Some(path) = audio_log_path() {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -197,10 +239,11 @@ enum AudioCommand {
 pub struct AudioPlayer {
     tx: Option<mpsc::Sender<AudioCommand>>,
     diag_enabled: bool,
+    telemetry: Option<Arc<SessionTelemetry>>,
 }
 
 impl AudioPlayer {
-    pub fn spawn_native() -> Self {
+    pub fn spawn_native(telemetry: Option<Arc<SessionTelemetry>>) -> Self {
         reset_audio_diag_log();
         #[cfg(windows)]
         {
@@ -212,6 +255,7 @@ impl AudioPlayer {
                 Ok(_) => Self {
                     tx: Some(tx),
                     diag_enabled: true,
+                    telemetry,
                 },
                 Err(err) => {
                     warn!(error = %err, "Failed to spawn RDPSND audio playback thread");
@@ -219,6 +263,7 @@ impl AudioPlayer {
                     Self {
                         tx: None,
                         diag_enabled: true,
+                        telemetry,
                     }
                 }
             }
@@ -228,6 +273,7 @@ impl AudioPlayer {
             Self {
                 tx: None,
                 diag_enabled: true,
+                telemetry,
             }
         }
     }
@@ -237,6 +283,7 @@ impl AudioPlayer {
         Self {
             tx: None,
             diag_enabled: false,
+            telemetry: None,
         }
     }
 
@@ -244,8 +291,35 @@ impl AudioPlayer {
         if pcm.is_empty() {
             return;
         }
+        let (play_format, play_pcm) = if format.is_ieee_float() {
+            let block_align = format.n_channels * 2;
+            let converted_fmt = PcmAudioFormat {
+                format_tag: WAVE_FORMAT_PCM_TAG,
+                n_channels: format.n_channels,
+                n_samples_per_sec: format.n_samples_per_sec,
+                n_avg_bytes_per_sec: format.n_samples_per_sec * u32::from(block_align),
+                n_block_align: block_align,
+                bits_per_sample: 16,
+                extra_data: Vec::new(),
+            };
+            (converted_fmt, convert_ieee_f32_to_i16_pcm(&pcm))
+        } else {
+            (format, pcm)
+        };
+        if let Some(ref telemetry) = self.telemetry {
+            let count = telemetry.record_wave_packet();
+            if count == 1 || count.is_multiple_of(500) {
+                self.log_milestone(&format!(
+                    "wave packet #{count} submitted ({} bytes)",
+                    play_pcm.len()
+                ));
+            }
+        }
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(AudioCommand::Play { format, pcm });
+            let _ = tx.send(AudioCommand::Play {
+                format: play_format,
+                pcm: play_pcm,
+            });
         }
     }
 
@@ -258,6 +332,12 @@ impl AudioPlayer {
     pub fn close(&self) {
         if let Some(ref tx) = self.tx {
             let _ = tx.send(AudioCommand::Close);
+        }
+    }
+
+    fn set_telemetry_status(&self, status: impl Into<String>) {
+        if let Some(ref telemetry) = self.telemetry {
+            telemetry.set_audio_status(status);
         }
     }
 
@@ -664,6 +744,15 @@ impl RdpsndEngine {
         let client_version = server_version.clamp(2, 8);
 
         if let Some(primary) = self.negotiated_formats.first() {
+            let short_transport = if self.transport_name.starts_with("DVC:") {
+                "DVC"
+            } else {
+                "SVC"
+            };
+            let khz = primary.n_samples_per_sec / 1000;
+            self.player.set_telemetry_status(format!(
+                "Active · {short_transport} {khz} kHz"
+            ));
             info!(
                 transport = self.transport_name,
                 server_version,
@@ -685,6 +774,8 @@ impl RdpsndEngine {
                 primary.bits_per_sample
             ));
         } else {
+            self.player
+                .set_telemetry_status("No compatible PCM format");
             warn!(
                 transport = self.transport_name,
                 server_formats = parsed.len(),
@@ -1093,5 +1184,33 @@ mod tests {
         let cont = [0u8, 0, 0, 0, 5, 6, 7, 8];
         let reply = chan.process(&cont).expect("wave continuation");
         assert_eq!(reply.len(), 1);
+    }
+
+    #[test]
+    fn converts_ieee_float_samples_to_i16_pcm_and_prioritizes_plain_pcm() {
+        let mut float_bytes = Vec::new();
+        float_bytes.extend_from_slice(&0.0_f32.to_le_bytes());
+        float_bytes.extend_from_slice(&1.0_f32.to_le_bytes());
+        float_bytes.extend_from_slice(&(-1.0_f32).to_le_bytes());
+        float_bytes.extend_from_slice(&f32::NAN.to_le_bytes());
+        let pcm16 = convert_ieee_f32_to_i16_pcm(&float_bytes);
+        assert_eq!(pcm16.len(), 8);
+        assert_eq!(i16::from_le_bytes([pcm16[0], pcm16[1]]), 0);
+        assert_eq!(i16::from_le_bytes([pcm16[2], pcm16[3]]), 32_767);
+        assert_eq!(i16::from_le_bytes([pcm16[4], pcm16[5]]), -32_767);
+        assert_eq!(i16::from_le_bytes([pcm16[6], pcm16[7]]), 0);
+
+        let ieee_48k = PcmAudioFormat {
+            format_tag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 384_000,
+            n_block_align: 8,
+            bits_per_sample: 32,
+            extra_data: Vec::new(),
+        };
+        let pcm_48k = pcm_fmt(48_000, 2, 16);
+        let selected = select_supported_pcm_formats(&[ieee_48k.clone(), pcm_48k.clone()]);
+        assert_eq!(selected, vec![pcm_48k, ieee_48k]);
     }
 }

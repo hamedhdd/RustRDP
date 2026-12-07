@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use eframe::egui::{Color32, ColorImage};
 use image::{ImageBuffer, Rgba};
 use tracing::{error, info};
 
@@ -31,13 +32,19 @@ impl DirtyRect {
     }
 }
 
-/// What the UI needs to upload to the GPU on the next VSync frame.
-pub enum PendingGpuUpload {
+/// Single-pass decoded pixel payload ready to upload to the GPU texture without scratch copies.
+#[derive(Debug)]
+pub enum PendingColorImage {
     Full {
         width: u16,
         height: u16,
+        image: ColorImage,
     },
-    Partial(DirtyRect),
+    Partial {
+        x: usize,
+        y: usize,
+        image: ColorImage,
+    },
     None,
 }
 
@@ -352,9 +359,9 @@ impl SharedFramebuffer {
         }
     }
 
-    /// Consumes the latest pending update into `scratch` (reusing its allocation)
-    /// so the GPU texture upload runs with zero per-frame allocations.
-    pub fn take_pending_upload(&self, scratch: &mut Vec<u8>) -> PendingGpuUpload {
+    /// Consumes the latest pending update directly into an `egui::ColorImage` in a single pass
+    /// so the GPU texture upload avoids intermediate scratch-buffer copies.
+    pub fn take_pending_color_image(&self) -> PendingColorImage {
         self.repaint_pending.store(false, Ordering::Release);
 
         let mut state = match self.inner.lock() {
@@ -363,13 +370,18 @@ impl SharedFramebuffer {
         };
 
         if state.full_dirty && state.width > 0 && state.height > 0 {
+            let width = state.width;
+            let height = state.height;
             state.full_dirty = false;
             state.dirty_rect = None;
-            scratch.clear();
-            scratch.extend_from_slice(&state.rgba);
-            return PendingGpuUpload::Full {
-                width: state.width,
-                height: state.height,
+            let image = ColorImage::from_rgba_premultiplied(
+                [usize::from(width), usize::from(height)],
+                &state.rgba,
+            );
+            return PendingColorImage::Full {
+                width,
+                height,
+                image,
             };
         }
 
@@ -377,19 +389,25 @@ impl SharedFramebuffer {
             let full_w = usize::from(state.width);
             let stride = full_w * 4;
             let row_bytes = rect.width * 4;
-            scratch.clear();
-            scratch.reserve(rect.width * rect.height * 4);
-            for row in rect.y..(rect.y + rect.height) {
-                let start = row * stride + rect.x * 4;
-                let end = start + row_bytes;
-                if end <= state.rgba.len() {
-                    scratch.extend_from_slice(&state.rgba[start..end]);
+            let mut image = ColorImage::filled([rect.width, rect.height], Color32::BLACK);
+            let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut image.pixels);
+            for (local_row, src_row) in (rect.y..(rect.y + rect.height)).enumerate() {
+                let src_start = src_row * stride + rect.x * 4;
+                let src_end = src_start + row_bytes;
+                let dst_start = local_row * row_bytes;
+                let dst_end = dst_start + row_bytes;
+                if src_end <= state.rgba.len() && dst_end <= dst_bytes.len() {
+                    dst_bytes[dst_start..dst_end].copy_from_slice(&state.rgba[src_start..src_end]);
                 }
             }
-            return PendingGpuUpload::Partial(rect);
+            return PendingColorImage::Partial {
+                x: rect.x,
+                y: rect.y,
+                image,
+            };
         }
 
-        PendingGpuUpload::None
+        PendingColorImage::None
     }
 }
 
@@ -473,12 +491,12 @@ mod tests {
         let mut src = vec![0u8; 4 * 4 * 4];
         // Initial full frame
         assert!(fb.write_region(4, 4, &src, None));
-        let mut scratch = Vec::new();
         assert!(matches!(
-            fb.take_pending_upload(&mut scratch),
-            PendingGpuUpload::Full {
+            fb.take_pending_color_image(),
+            PendingColorImage::Full {
                 width: 4,
-                height: 4
+                height: 4,
+                ..
             }
         ));
 
@@ -512,19 +530,12 @@ mod tests {
             })
         ));
 
-        match fb.take_pending_upload(&mut scratch) {
-            PendingGpuUpload::Partial(r) => {
-                assert_eq!(
-                    r,
-                    DirtyRect {
-                        x: 0,
-                        y: 0,
-                        width: 2,
-                        height: 2
-                    }
-                );
-                assert_eq!(&scratch[0..4], &[255, 0, 0, 255]);
-                assert_eq!(&scratch[12..16], &[0, 255, 0, 255]);
+        match fb.take_pending_color_image() {
+            PendingColorImage::Partial { x, y, image } => {
+                assert_eq!((x, y), (0, 0));
+                assert_eq!(image.size, [2, 2]);
+                assert_eq!(image.pixels[0], Color32::from_rgba_premultiplied(255, 0, 0, 255));
+                assert_eq!(image.pixels[3], Color32::from_rgba_premultiplied(0, 255, 0, 255));
             }
             _ => panic!("expected coalesced partial upload"),
         }

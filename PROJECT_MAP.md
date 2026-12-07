@@ -18,8 +18,9 @@ rust-rdp-client/
     ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
     ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
     ├── audio.rs        # Self-contained [MS-RDPEA] RDPSND engine (AUDIO_PLAYBACK_DVC + static rdpsnd + Win32 waveOut playback)
-    ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
-    ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
+    ├── config.rs         # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
+    ├── dvc.rs            # Custom [MS-RDPEDYC] V2 DVC manager (AUDIO_PLAYBACK_DVC, AUDIO_PLAYBACK_LOSSY_DVC, ZGFX, DISP)
+    ├── error.rs          # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
     ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
@@ -27,14 +28,15 @@ rust-rdp-client/
     ├── rdp_file.rs     # Standard Windows .rdp file importer (UTF-8 & UTF-16LE) and exporter
     ├── clipboard.rs    # Pure-Rust DirectCliprdrBackend (bidirectional CF_UNICODETEXT + CF_HDROP file/folder copy with FD_PROGRESSUI)
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
-    ├── connector.rs    # X.224 -> TLS (SPKI SHA-256 TOFU + RTT measurement) -> CredSSP/NLA -> MCS/Capabilities + CLIPRDR/RDPDR/RDPSND/DISP channels
-    ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
-    ├── renderer.rs     # Zero-lag coalesced SharedFramebuffer (dirty-rect merging, direct XRGB BitBlt & overlay restore), PNG export
-    ├── session.rs      # ActiveStage PDU loop, dirty-rect extraction, DeactivateAll reactivation, CLIPRDR/DISP/Disconnect commands
-    ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, icon-only RDP connection bar + Connection Quality popover)
+    ├── connector.rs      # X.224 -> TLS (SPKI SHA-256 TOFU + RTT measurement) -> CredSSP/NLA -> MCS/Capabilities (RFX NON_CAC) + CLIPRDR/RDPDR/RDPSND/DVC V2
+    ├── input.rs          # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
+    ├── renderer.rs       # Zero-lag coalesced SharedFramebuffer (single-pass ColorImage upload, dirty-rect merging, direct XRGB BitBlt), PNG export
+    ├── session.rs        # Buffered PDU draining loop, FrameMarker atomic batching, live codec inspection, DeactivateAll reactivation, CLIPRDR/DISP/Disconnect
+    ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, icon-only RDP connection bar + live codec/audio popover)
     ├── software_host.rs  # Direct zero-copy Win32 GDI BitBlt host (winit + softbuffer present_with_damage + egui chrome)
-    ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + renderer/VSync settings + legacy migration
-    ├── theme.rs        # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
+    ├── storage.rs        # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + renderer/VSync settings + legacy migration
+    ├── telemetry.rs      # Lock-minimal SessionTelemetry (live codec/audio state + privacy-safe %APPDATA%\RustRDP\session.log)
+    ├── theme.rs          # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
     └── gui.rs          # Windows 11 Devices gallery main window, Add/Edit PC flow, and multi-session orchestration
 ```
 
@@ -47,13 +49,13 @@ rust-rdp-client/
    - `tls::upgrade_to_tls` (`rustls` TLS upgrade + SPKI extraction)
    - `connect_finalize` (CredSSP/NLA via `sspi`, MCS Connect, Channel Join, Licensing, Capabilities)
 3. **Active Session (`session.rs`)**:
-   - Reads server PDUs via `framed.read_pdu()` -> `ActiveStage::process` -> updates `DecodedImage` (`PixelFormat::RgbA32`).
-   - Publishes `FrameSnapshot` to `FramebufferSink` (`WatchFramebufferSink`).
+   - Inspects incoming FastPath PDUs (`inspect_fastpath_frame`) to update `SessionTelemetry` with the active graphics codec, drains up to 64 already-buffered PDUs per wakeup, and coalesces `FrameMarker(Begin..End)` strips atomically into `DecodedImage` before notifying `FramebufferSink`.
+   - Publishes coalesced `DirtyRect` updates to `SharedFramebufferSink` and batches non-empty response writes (e.g., `FrameAcknowledgePdu`).
    - Receives `FastPathInputEvent` batches from `mpsc::UnboundedReceiver` -> `ActiveStage::process_fastpath_input` -> writes encoded frames to server.
 4. **Presentation (`graphics.rs` / `gui.rs` / `session_window.rs` / `renderer.rs`)**:
    - `graphics.rs` probes `wgpu` (DirectX 12 / Vulkan / WARP, restricted to DX12 inside `SM_REMOTESESSION`) before event-loop creation, and automatically falls back to `egui_software_backend` + `softbuffer` (pure-Rust CPU GDI) with a one-shot relaunch safety net if no GPU/WARP surface is available.
-   - `SharedFramebufferSink` coalesces dirty rects in-place so the UI uploads at most one `set_partial` texture update per VSync.
-   - Active RDP sessions render in separate deferred native OS windows (`show_viewport_deferred`) on GPU or direct-blit full-screen / embedded windows (`software_host.rs`) on CPU GDI fallback, featuring a native icon-only RDP connection bar (Pin, 4-bar Connection Quality popover, Minimize, Restore/Fullscreen, Close).
+   - `SharedFramebuffer::take_pending_color_image` converts pending full/partial regions directly into `egui::ColorImage` in a single pass so the UI uploads at most one `set_partial` texture update per VSync.
+   - Active RDP sessions render in separate deferred native OS windows (`show_viewport_deferred`) on GPU or direct-blit full-screen / embedded windows (`software_host.rs`) on CPU GDI fallback, featuring a native icon-only RDP connection bar (Pin, 4-bar Connection Quality popover with live codec & audio status, Minimize, Restore/Fullscreen, Close).
    - Window keyboard/mouse events pass through `InputTranslator` -> `mpsc::UnboundedSender`.
 
 ## 3. CLI & Interface Contract

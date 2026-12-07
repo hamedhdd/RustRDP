@@ -6,6 +6,7 @@ mod clipboard;
 mod config;
 mod connector;
 mod drive;
+mod dvc;
 mod error;
 mod graphics;
 mod gui;
@@ -18,20 +19,24 @@ mod session;
 mod session_window;
 mod software_host;
 mod storage;
+mod telemetry;
 mod theme;
 mod tls;
+
+use std::sync::Arc;
 
 use clap::Parser;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{CliArgs, RdpConfig};
+use crate::config::{AudioMode, CliArgs, RdpConfig};
 use crate::connector::connect_rdp;
 use crate::error::Result;
 use crate::gui::run_gui;
 use crate::renderer::{SharedFramebuffer, SharedFramebufferSink};
 use crate::session::run_active_session;
+use crate::telemetry::SessionTelemetry;
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -105,9 +110,14 @@ fn run() -> Result<()> {
             .build()?;
         let local = tokio::task::LocalSet::new();
         return local.block_on(&rt, async move {
-            let connected = connect_rdp(&cfg, None, None, false).await?;
+            let telemetry = Arc::new(SessionTelemetry::new(
+                cfg.resources.audio_mode == AudioMode::PlayLocal,
+                cfg.experience.remotefx,
+            ));
+            let connected =
+                connect_rdp(&cfg, None, None, false, Arc::clone(&telemetry)).await?;
             let sink = Box::new(SharedFramebufferSink::new(fb, cfg.screenshot.clone(), None));
-            run_active_session(connected, cmd_rx, clip_rx, None, sink).await
+            run_active_session(connected, cmd_rx, clip_rx, None, sink, telemetry).await
         });
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "rust-rdp-client"
-version = "0.15.1"
+version = "0.16.0"
 edition = "2024"
 description = "RustRDP — Pure-Rust Remote Desktop Client without Windows mstsc libraries"
 license = "MIT OR Apache-2.0"
