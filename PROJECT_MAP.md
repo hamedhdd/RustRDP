@@ -18,7 +18,7 @@ rust-rdp-client/
     ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
     ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig, LocalResourcesConfig
-    ├── error.rs        # Typed RdpClientError enum via thiserror
+    ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
     ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironrdp::cliprdr::backend::CliprdrBackendFactory;
 use ironrdp::cliprdr::Cliprdr;
@@ -16,7 +16,11 @@ use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, TokioFramed};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tracing::info;
+
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
@@ -108,7 +112,9 @@ pub async fn connect_rdp(
     info!(%addr, "connecting TCP socket to RDP server");
 
     let connect_started = Instant::now();
-    let tcp_stream = TcpStream::connect(&addr).await?;
+    let tcp_stream = timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| RdpClientError::Timeout("TCP connection".to_owned()))??;
     let connect_rtt_ms = connect_started
         .elapsed()
         .as_millis()
@@ -169,11 +175,18 @@ pub async fn connect_rdp(
     }
 
     // Phase 1: X.224 Connection Request / Confirm
-    let should_upgrade = connect_begin(&mut framed, &mut connector).await?;
+    let should_upgrade = timeout(
+        HANDSHAKE_STEP_TIMEOUT,
+        connect_begin(&mut framed, &mut connector),
+    )
+    .await
+    .map_err(|_| RdpClientError::Timeout("RDP protocol negotiation".to_owned()))??;
 
     // Phase 2: Pure-Rust TLS Upgrade (rustls) + Server Certificate Verification (TOFU)
     let (tcp_stream, leftover) = framed.into_inner();
-    let tls_result = upgrade_to_tls(tcp_stream, &cfg.host).await?;
+    let tls_result = timeout(HANDSHAKE_STEP_TIMEOUT, upgrade_to_tls(tcp_stream, &cfg.host))
+        .await
+        .map_err(|_| RdpClientError::Timeout("TLS handshake".to_owned()))??;
 
     if verify_cert {
         let actual = &tls_result.cert_info.sha256_fingerprint;
@@ -195,16 +208,20 @@ pub async fn connect_rdp(
 
     // Phase 3: CredSSP/NLA + Basic Settings + Channel Join + Licensing + Capabilities Exchange
     let mut network_client = DirectNetworkClient;
-    let connection_result = connect_finalize(
-        upgraded,
-        &mut tls_framed,
-        connector,
-        ServerName::new(&cfg.host),
-        tls_result.server_public_key,
-        Some(&mut network_client),
-        None,
+    let connection_result = timeout(
+        HANDSHAKE_STEP_TIMEOUT,
+        connect_finalize(
+            upgraded,
+            &mut tls_framed,
+            connector,
+            ServerName::new(&cfg.host),
+            tls_result.server_public_key,
+            Some(&mut network_client),
+            None,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| RdpClientError::Timeout("sign-in / CredSSP authentication".to_owned()))??;
 
     info!(
         width = connection_result.desktop_size.width,

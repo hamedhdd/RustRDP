@@ -16,6 +16,7 @@ use crate::artwork::{
     draw_restore_window_icon, draw_scale_mode_icon, draw_signal_bars_icon, load_app_icon,
 };
 use crate::config::{RdpConfig, SecurityMode};
+use crate::error::{ConnectionErrorCategory, ConnectionErrorInfo};
 use crate::input::InputTranslator;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingGpuUpload, SharedFramebuffer};
@@ -47,10 +48,10 @@ pub enum SessionWindowStatus {
     Reconnecting {
         attempt: u8,
         max_attempts: u8,
-        last_error: String,
+        last_error: ConnectionErrorInfo,
         retry_at: Instant,
     },
-    Failed(String),
+    Failed(ConnectionErrorInfo),
 }
 
 #[derive(Debug)]
@@ -62,7 +63,7 @@ pub enum SessionEvent {
         expected_fingerprint: Option<String>,
         actual_fingerprint: String,
     },
-    Disconnected(Option<String>),
+    Disconnected(Option<ConnectionErrorInfo>),
 }
 
 /// Outcome returned by `ActiveSessionWindow::render_viewport` so the parent
@@ -73,6 +74,14 @@ pub enum SessionViewportOutcome {
     Close,
     TrustCertificate(String),
     ReconnectNow,
+    RetryWithCredentials { username: String, password: String },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FullscreenSettle {
+    bounds: VirtualDesktopBounds,
+    next_check_at: Instant,
+    attempts_left: u8,
 }
 
 /// Independent native OS window hosting a single active RDP session.
@@ -108,6 +117,7 @@ pub struct ActiveSessionWindow {
     prev_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u16, u16)>,
     is_fullscreen: bool,
+    init_window_size: Vec2,
     scaling_mode: ScalingMode,
     saved_window_rect: Option<(Pos2, Vec2)>,
     fullscreen_bar_pinned: bool,
@@ -116,10 +126,16 @@ pub struct ActiveSessionWindow {
     pointer_over_overlay: bool,
     connect_rtt_ms: Option<u32>,
     pending_fullscreen_apply: bool,
-    pending_bounds_reapply: Option<VirtualDesktopBounds>,
+    pending_bounds_reapply: Option<FullscreenSettle>,
     was_ever_connected: bool,
-    reconnect_attempt: u8,
+    pub reconnect_attempt: u8,
     frame_timestamps: VecDeque<Instant>,
+    retry_username: String,
+    retry_password: String,
+    retry_show_password: bool,
+    retry_password_focused: bool,
+    retry_validation_error: Option<String>,
+    show_error_details: bool,
 }
 
 impl ActiveSessionWindow {
@@ -146,6 +162,11 @@ impl ActiveSessionWindow {
         } else {
             "Bitmap".to_owned()
         };
+        let init_window_size = Vec2::new(
+            f32::from(desktop_width).clamp(800.0, 1440.0),
+            f32::from(desktop_height).clamp(520.0, 900.0),
+        );
+        let retry_username = session_config.username.clone();
         Self {
             profile_id,
             viewport_id,
@@ -173,6 +194,7 @@ impl ActiveSessionWindow {
             prev_modifiers: egui::Modifiers::NONE,
             last_pointer_sent: None,
             is_fullscreen: false,
+            init_window_size,
             scaling_mode: ScalingMode::Fit,
             saved_window_rect: None,
             fullscreen_bar_pinned: false,
@@ -185,6 +207,12 @@ impl ActiveSessionWindow {
             was_ever_connected: false,
             reconnect_attempt: 0,
             frame_timestamps: VecDeque::with_capacity(120),
+            retry_username,
+            retry_password: String::new(),
+            retry_show_password: false,
+            retry_password_focused: false,
+            retry_validation_error: None,
+            show_error_details: false,
         }
     }
 
@@ -198,6 +226,7 @@ impl ActiveSessionWindow {
         self.cmd_tx = cmd_tx;
         self.framebuffer = framebuffer;
         self.event_rx = event_rx;
+        self.pending_outcome = SessionViewportOutcome::KeepOpen;
         self.status = SessionWindowStatus::Connecting;
     }
 
@@ -263,8 +292,10 @@ impl ActiveSessionWindow {
                     };
                 }
                 SessionEvent::Disconnected(maybe_err) => match maybe_err {
-                    Some(err) => {
-                        if self.was_ever_connected && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
+                    Some(info) => {
+                        if self.was_ever_connected
+                            && info.is_auto_reconnectable()
+                            && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
                         {
                             self.reconnect_attempt += 1;
                             const BACKOFF_SECS: [u64; 5] = [2, 4, 8, 12, 16];
@@ -273,11 +304,17 @@ impl ActiveSessionWindow {
                             self.status = SessionWindowStatus::Reconnecting {
                                 attempt: self.reconnect_attempt,
                                 max_attempts: MAX_RECONNECT_ATTEMPTS,
-                                last_error: err,
+                                last_error: info,
                                 retry_at: Instant::now() + Duration::from_secs(delay_secs),
                             };
                         } else {
-                            self.status = SessionWindowStatus::Failed(err);
+                            self.retry_username = self.session_config.username.clone();
+                            self.retry_password.clear();
+                            self.retry_show_password = false;
+                            self.retry_password_focused = false;
+                            self.retry_validation_error = None;
+                            self.show_error_details = false;
+                            self.status = SessionWindowStatus::Failed(info);
                         }
                     }
                     None => {
@@ -314,20 +351,7 @@ impl ActiveSessionWindow {
             return SessionViewportOutcome::Close;
         }
 
-        if self.pending_fullscreen_apply {
-            self.pending_fullscreen_apply = false;
-            self.set_borderless_fullscreen(ctx, true);
-        } else if let Some(b) = self.pending_bounds_reapply.take() {
-            let ppp = ctx.pixels_per_point().max(1.0);
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                b.left as f32 / ppp,
-                b.top as f32 / ppp,
-            )));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                b.width as f32 / ppp,
-                b.height as f32 / ppp,
-            )));
-        }
+        self.process_pending_fullscreen(ctx);
 
         let mut outcome = SessionViewportOutcome::KeepOpen;
         match self.status.clone() {
@@ -374,11 +398,7 @@ impl ActiveSessionWindow {
                 if self.is_fullscreen {
                     self.set_borderless_fullscreen(ctx, false);
                 }
-                let mut keep_open = true;
-                self.render_error_screen(ctx, &err, &mut keep_open);
-                if !keep_open {
-                    outcome = SessionViewportOutcome::Close;
-                }
+                self.render_error_screen(ctx, &err, &mut outcome);
             }
             SessionWindowStatus::Connected => {
                 let mut keep_open = true;
@@ -406,22 +426,7 @@ impl ActiveSessionWindow {
                 return;
             }
 
-            if self.pending_fullscreen_apply {
-                self.pending_fullscreen_apply = false;
-                self.set_borderless_fullscreen(ctx, true);
-            } else if let Some(b) = self.pending_bounds_reapply.take() {
-                // Re-apply OuterPosition + InnerSize one frame after Decorations(false)
-                // so Windows finishes removing WS_CAPTION/WS_THICKFRAME and snaps cleanly over the taskbar.
-                let ppp = ctx.pixels_per_point().max(1.0);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                    b.left as f32 / ppp,
-                    b.top as f32 / ppp,
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                    b.width as f32 / ppp,
-                    b.height as f32 / ppp,
-                )));
-            }
+            self.process_pending_fullscreen(ctx);
 
             if embedded {
                 self.render_embedded_session(ctx, &mut outcome);
@@ -472,11 +477,7 @@ impl ActiveSessionWindow {
                     if self.is_fullscreen {
                         self.set_borderless_fullscreen(ctx, false);
                     }
-                    let mut keep_open = true;
-                    self.render_error_screen(ctx, &err, &mut keep_open);
-                    if !keep_open {
-                        outcome = SessionViewportOutcome::Close;
-                    }
+                    self.render_error_screen(ctx, &err, &mut outcome);
                 }
                 SessionWindowStatus::Connected => {
                     let mut keep_open = true;
@@ -491,28 +492,66 @@ impl ActiveSessionWindow {
         outcome
     }
 
-    pub fn build_viewport_builder(&self, ppp: f32) -> ViewportBuilder {
-        let mut builder = ViewportBuilder::default()
+    pub fn build_viewport_builder(&self, _ppp: f32) -> ViewportBuilder {
+        // Keep the ViewportBuilder immutable across frames so parent ROOT repaints
+        // never patch/overwrite active borderless fullscreen geometry or trigger recreation.
+        ViewportBuilder::default()
             .with_title(&self.title)
             .with_icon(load_app_icon())
-            .with_min_inner_size(Vec2::new(640.0, 420.0));
+            .with_min_inner_size(Vec2::new(640.0, 420.0))
+            .with_inner_size(self.init_window_size)
+            .with_decorations(true)
+            .with_clamp_size_to_monitor_size(false)
+    }
 
-        if self.is_fullscreen {
-            builder = builder.with_decorations(false);
-            if let Some(b) = self.target_bounds {
-                builder = builder
-                    .with_position(Pos2::new(b.left as f32 / ppp, b.top as f32 / ppp))
-                    .with_inner_size(Vec2::new(b.width as f32 / ppp, b.height as f32 / ppp));
-            }
-        } else {
-            let init_w = (f32::from(self.desktop_width) / ppp).clamp(800.0, 1440.0);
-            let init_h = (f32::from(self.desktop_height) / ppp).clamp(520.0, 900.0);
-            builder = builder
-                .with_decorations(true)
-                .with_inner_size(Vec2::new(init_w, init_h));
+    /// Processes deferred borderless fullscreen transitions and verifies that Win32
+    /// actually settled on the target monitor bounds after stripping window decorations.
+    fn process_pending_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.pending_fullscreen_apply {
+            self.pending_fullscreen_apply = false;
+            self.set_borderless_fullscreen(ctx, true);
+            return;
         }
 
-        builder
+        let Some(mut settle) = self.pending_bounds_reapply else {
+            return;
+        };
+        let now = Instant::now();
+        if now < settle.next_check_at {
+            ctx.request_repaint_after(settle.next_check_at.saturating_duration_since(now));
+            return;
+        }
+
+        let b = settle.bounds;
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let target_pos = Pos2::new(b.left as f32 / ppp, b.top as f32 / ppp);
+        let target_size = Vec2::new(b.width as f32 / ppp, b.height as f32 / ppp);
+        let (actual_outer, actual_inner) =
+            ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+
+        let settled = matches!(
+            (actual_outer, actual_inner),
+            (Some(o), Some(inn))
+                if (o.min.x - target_pos.x).abs() <= 2.0
+                    && (o.min.y - target_pos.y).abs() <= 2.0
+                    && (inn.width() - target_size.x).abs() <= 2.0
+                    && (inn.height() - target_size.y).abs() <= 2.0
+        );
+
+        if !settled || settle.attempts_left == 5 {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target_pos));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
+        }
+
+        settle.attempts_left = settle.attempts_left.saturating_sub(1);
+        if settle.attempts_left > 0 && (!settled || settle.attempts_left == 4) {
+            settle.next_check_at = Instant::now() + Duration::from_millis(60);
+            self.pending_bounds_reapply = Some(settle);
+            ctx.request_repaint_after(Duration::from_millis(60));
+        } else {
+            self.pending_bounds_reapply = None;
+        }
     }
 
     /// Toggles **Borderless Windowed Fullscreen** strictly on THIS RDP session viewport,
@@ -536,6 +575,7 @@ impl ActiveSessionWindow {
             }
 
             if let Some(b) = self.target_bounds {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
                     b.left as f32 / ppp,
@@ -545,9 +585,15 @@ impl ActiveSessionWindow {
                     b.width as f32 / ppp,
                     b.height as f32 / ppp,
                 )));
-                // Schedule a one-frame re-snap after Windows strips the titlebar frame
-                self.pending_bounds_reapply = Some(b);
-                ctx.request_repaint();
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                // Repeatedly verify & re-snap over up to ~250ms while Windows finishes stripping
+                // WS_CAPTION/WS_THICKFRAME on newly opened viewports.
+                self.pending_bounds_reapply = Some(FullscreenSettle {
+                    bounds: b,
+                    next_check_at: Instant::now() + Duration::from_millis(25),
+                    attempts_left: 5,
+                });
+                ctx.request_repaint_after(Duration::from_millis(25));
 
                 if self.target_monitors.len() > 1 {
                     let _ = self
@@ -562,12 +608,15 @@ impl ActiveSessionWindow {
                         height: b.height,
                     });
                 }
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
             }
 
             self.is_fullscreen = true;
             self.fullscreen_bar_visible = true;
         } else {
             self.pending_bounds_reapply = None;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             if let Some((pos, size)) = self.saved_window_rect.take() {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
@@ -625,32 +674,49 @@ impl ActiveSessionWindow {
             });
     }
 
-    fn render_error_screen(&mut self, ctx: &egui::Context, err: &str, keep_open: &mut bool) {
+    fn render_error_screen(
+        &mut self,
+        ctx: &egui::Context,
+        err: &ConnectionErrorInfo,
+        outcome: &mut SessionViewportOutcome,
+    ) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(LAYER_BG))
             .show(ctx, |_| {});
         egui::Area::new(egui::Id::new(("rdp_error_card", self.viewport_id)))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                self.render_error_card(ui, err, keep_open);
+                self.render_error_card(ui, err, outcome);
             });
     }
 
-    fn render_error_card(&self, ui: &mut egui::Ui, err: &str, keep_open: &mut bool) {
+    fn render_error_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        err: &ConnectionErrorInfo,
+        outcome: &mut SessionViewportOutcome,
+    ) {
+        let is_auth = err.category == ConnectionErrorCategory::Authentication;
         egui::Frame::new()
             .fill(CARD_BG)
             .stroke(Stroke::new(1.0, ERR_BORDER))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(24))
             .show(ui, |ui| {
-                ui.set_width(440.0);
+                ui.set_width(452.0);
                 ui.label(
-                    RichText::new("Connection ended")
+                    RichText::new(&err.title)
                         .size(17.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.active_addr)
+                        .font(FontId::new(12.0, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(ERR_BG)
                     .stroke(Stroke::new(1.0, ERR_BORDER))
@@ -658,18 +724,147 @@ impl ActiveSessionWindow {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(err).size(13.0).color(ERR_TEXT)).wrap());
+                        ui.add(
+                            egui::Label::new(RichText::new(&err.message).size(13.0).color(ERR_TEXT))
+                                .wrap(),
+                        );
                     });
-                ui.add_space(16.0);
-                let close_btn = egui::Button::new(
-                    RichText::new("Close window").size(13.0).color(ACCENT_TEXT),
-                )
-                .fill(ACCENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(egui::vec2(120.0, 32.0));
-                if ui.add(close_btn).clicked() {
-                    *keep_open = false;
+
+                if is_auth {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Username").size(12.0).color(TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::TextEdit::singleline(&mut self.retry_username)
+                            .hint_text("Administrator"),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Password").size(12.0).color(TEXT_SECONDARY));
+                    ui.add_space(4.0);
+                    let mut submit_auth = false;
+                    let pw_field_w = (ui.available_width() - 72.0).max(140.0);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add_sized(
+                            [pw_field_w, 30.0],
+                            egui::TextEdit::singleline(&mut self.retry_password)
+                                .password(!self.retry_show_password)
+                                .hint_text("Enter password"),
+                        );
+                        if !self.retry_password_focused {
+                            resp.request_focus();
+                            self.retry_password_focused = true;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_auth = true;
+                        }
+                        let lbl = if self.retry_show_password {
+                            "Hide"
+                        } else {
+                            "Show"
+                        };
+                        if ui.add_sized([64.0, 30.0], egui::Button::new(lbl)).clicked() {
+                            self.retry_show_password = !self.retry_show_password;
+                        }
+                    });
+
+                    if let Some(ref val_err) = self.retry_validation_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(val_err).size(12.0).color(ERR_TEXT));
+                    }
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let try_btn = egui::Button::new(
+                            RichText::new("Try again").size(13.0).color(ACCENT_TEXT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(116.0, 32.0));
+                        if ui.add(try_btn).clicked() || submit_auth {
+                            let uname = self.retry_username.trim().to_owned();
+                            if uname.is_empty() {
+                                self.retry_validation_error =
+                                    Some("Username must not be empty.".to_owned());
+                            } else {
+                                self.retry_validation_error = None;
+                                let pw = std::mem::take(&mut self.retry_password);
+                                *outcome = SessionViewportOutcome::RetryWithCredentials {
+                                    username: uname,
+                                    password: pw,
+                                };
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([92.0, 32.0], egui::Button::new("Close"))
+                            .clicked()
+                        {
+                            *outcome = SessionViewportOutcome::Close;
+                        }
+                    });
+                } else {
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let retry_btn = egui::Button::new(
+                            RichText::new("Retry").size(13.0).color(ACCENT_TEXT),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(egui::vec2(112.0, 32.0));
+                        if ui.add(retry_btn).clicked() {
+                            *outcome = SessionViewportOutcome::ReconnectNow;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([92.0, 32.0], egui::Button::new("Close"))
+                            .clicked()
+                        {
+                            *outcome = SessionViewportOutcome::Close;
+                        }
+                    });
+                }
+
+                if !err.technical_detail.is_empty() && err.technical_detail != err.message {
+                    ui.add_space(10.0);
+                    let toggle_lbl = if self.show_error_details {
+                        "Hide technical details"
+                    } else {
+                        "Technical details"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_lbl).size(11.5).color(TEXT_MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.show_error_details = !self.show_error_details;
+                    }
+                    if self.show_error_details {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(CONTROL_BG)
+                            .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&err.technical_detail)
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
                 }
             });
     }
@@ -817,7 +1012,7 @@ impl ActiveSessionWindow {
         ctx: &egui::Context,
         attempt: u8,
         max_attempts: u8,
-        last_error: &str,
+        last_error: &ConnectionErrorInfo,
         retry_at: Instant,
         outcome: &mut SessionViewportOutcome,
     ) {
@@ -846,7 +1041,7 @@ impl ActiveSessionWindow {
         ui: &mut egui::Ui,
         attempt: u8,
         max_attempts: u8,
-        last_error: &str,
+        last_error: &ConnectionErrorInfo,
         retry_at: Instant,
         outcome: &mut SessionViewportOutcome,
     ) {
@@ -884,8 +1079,12 @@ impl ActiveSessionWindow {
                     );
                     ui.add_space(8.0);
                     ui.add(
-                        egui::Label::new(RichText::new(last_error).size(12.0).color(TEXT_MUTED))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(&last_error.message)
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -998,7 +1197,6 @@ impl ActiveSessionWindow {
                     self.set_borderless_fullscreen(ctx, false);
                 }
                 let mut still_open = true;
-                let mut keep = true;
                 egui::Window::new(&self.title)
                     .id(egui::Id::new(("embedded_rdp_win", self.viewport_id)))
                     .open(&mut still_open)
@@ -1006,9 +1204,9 @@ impl ActiveSessionWindow {
                     .auto_sized()
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
-                        self.render_error_card(ui, &err, &mut keep);
+                        self.render_error_card(ui, &err, outcome);
                     });
-                if !still_open || !keep {
+                if !still_open && *outcome == SessionViewportOutcome::KeepOpen {
                     *outcome = SessionViewportOutcome::Close;
                 }
             }

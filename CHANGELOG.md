@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - 2026-12-07
+
+### Fixed
+- **Borderless Fullscreen Startup Settle (`src/session_window.rs`)**:
+  - Kept `ActiveSessionWindow::build_viewport_builder` immutable across frames so parent `ROOT` repaints never patch or overwrite an active fullscreen transition.
+  - Added `FullscreenSettle` verification loop (`process_pending_fullscreen`) that sends `Maximized(false)` + `Decorations(false)` + target `OuterPosition`/`InnerSize` and re-verifies up to 5 times (~250 ms) until Win32 strips `WS_CAPTION`/`WS_THICKFRAME`, ensuring fullscreen starts truly full without needing a windowed-mode toggle.
+- **Disconnect Window Closing (`src/gui.rs`, `src/session_window.rs`)**:
+  - Fixed GPU session windows remaining open on a black screen until minimized after clicking Disconnect/Close: removed `ctx.send_viewport_cmd_to(g.viewport_id, ...)` from `ViewportId::ROOT` (which re-inserted the closing viewport into `ROOT`'s `viewport_output` and blocked `eframe::remove_viewports_not_in` from destroying the native OS window) and hid the closing child viewport immediately via `Visible(false)` while requesting a `ROOT` repaint.
+- **Authentication & Network Error Handling (`src/error.rs`, `src/connector.rs`, `src/session_window.rs`, `src/gui.rs`)**:
+  - Added 10s TCP connect timeout and 20s per-phase RDP/TLS/CredSSP handshake timeouts (`RdpClientError::Timeout`) so unreachable or firewalled hosts fail promptly instead of hanging indefinitely.
+  - Added `classify_connection_error` and full `std::error::Error::source()` chain inspection (`format_error_chain`) to distinguish wrong credentials / locked / expired / disabled / CredSSP abrupt-EOF errors (`ConnectionErrorCategory::Authentication`) from DNS, refused, timeout, reset, and unreachable errors (`ConnectionErrorCategory::Network`) — preventing pointless auto-reconnect loops on bad passwords.
+  - Added inline **Username** + **Password** re-entry (`Try again` / `Close`) on authentication failure, inline **Retry** / **Close** on network/TLS/protocol errors, expandable **Technical details**, and inline validation in the Connect password modal.
+
 ## [0.14.1] - 2026-12-07
 
 ### Fixed

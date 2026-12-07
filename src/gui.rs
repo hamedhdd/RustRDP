@@ -16,7 +16,9 @@ use crate::artwork::{
 use crate::clipboard::NativeClipboardHost;
 use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
 use crate::connector::connect_rdp;
-use crate::error::{RdpClientError, Result};
+use crate::error::{
+    classify_connection_error, ConnectionErrorCategory, ConnectionErrorInfo, RdpClientError, Result,
+};
 use crate::graphics::{
     list_detected_adapters, restart_current_process, PresentModePreference, RendererPreference,
     RuntimeGraphicsInfo,
@@ -145,6 +147,7 @@ struct ConnectPrompt {
     password: String,
     show_password: bool,
     focused_once: bool,
+    validation_error: Option<String>,
 }
 
 /// Main `eframe` application hosting the Windows 11 Fluent 2 Devices gallery
@@ -294,7 +297,11 @@ impl RdpClientApp {
         ) {
             Ok(c) => c,
             Err(e) => {
-                self.banner_error = Some(e.to_string());
+                if let Some(prompt) = self.connect_prompt.as_mut() {
+                    prompt.validation_error = Some(e.to_string());
+                } else {
+                    self.banner_error = Some(e.to_string());
+                }
                 return;
             }
         };
@@ -353,6 +360,7 @@ impl RdpClientApp {
         worker_seq: u64,
     ) -> std::io::Result<()> {
         let cfg = session_window.session_config.clone();
+        let addr_for_err = cfg.socket_addr();
         let framebuffer = SharedFramebuffer::new();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
@@ -379,7 +387,12 @@ impl RdpClientApp {
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
+                        let info = ConnectionErrorInfo::simple(
+                            ConnectionErrorCategory::Protocol,
+                            "Session startup failed",
+                            e.to_string(),
+                        );
+                        let _ = event_tx.send(SessionEvent::Disconnected(Some(info)));
                         event_ctx.request_repaint_of(child_viewport_id);
                         event_ctx.request_repaint_of(egui::ViewportId::ROOT);
                         return;
@@ -434,7 +447,8 @@ impl RdpClientApp {
                     }
                     Err(e) => {
                         error!(error = %e, "RDP session failed");
-                        let _ = event_tx.send(SessionEvent::Disconnected(Some(e.to_string())));
+                        let info = classify_connection_error(&e, &addr_for_err);
+                        let _ = event_tx.send(SessionEvent::Disconnected(Some(info)));
                     }
                 }
                 event_ctx.request_repaint_of(child_viewport_id);
@@ -1177,6 +1191,7 @@ impl RdpClientApp {
                         password: String::new(),
                         show_password: false,
                         focused_once: false,
+                        validation_error: None,
                     });
                 }
                 CardAction::FocusSession(profile_id) => {
@@ -1200,12 +1215,9 @@ impl RdpClientApp {
                             g.request_disconnect();
                             if embedded {
                                 g.exit_fullscreen_if_needed(ctx);
-                            } else {
-                                ctx.send_viewport_cmd_to(
-                                    g.viewport_id,
-                                    egui::ViewportCommand::Close,
-                                );
                             }
+                            // Dropping from `self.sessions` omits this viewport from ROOT's
+                            // `viewport_output`, so eframe's `remove_viewports_not_in` closes the window.
                             false
                         } else {
                             true
@@ -1818,6 +1830,7 @@ impl RdpClientApp {
                     password: String::new(),
                     show_password: false,
                     focused_once: false,
+                    validation_error: None,
                 });
             }
         } else if close_editor {
@@ -2090,9 +2103,10 @@ impl RdpClientApp {
             egui::Window::new(format!("Connect to {}", prompt.profile.display_title()))
                 .collapsible(false)
                 .resizable(false)
+                .auto_sized()
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(400.0, 214.0))
                 .show(ctx, |ui| {
+                    ui.set_width(368.0);
                     let monitor_desc = match &prompt.profile.monitor_mode {
                         MonitorMode::Single => "Single monitor".to_owned(),
                         MonitorMode::AllMonitors => "All monitors".to_owned(),
@@ -2142,6 +2156,14 @@ impl RdpClientApp {
                         }
                     });
 
+                    if let Some(ref val_err) = prompt.validation_error {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(val_err).size(12.0).color(ERR_TEXT))
+                                .wrap(),
+                        );
+                    }
+
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         let btn = egui::Button::new(
@@ -2152,9 +2174,16 @@ impl RdpClientApp {
                         .corner_radius(CornerRadius::same(4))
                         .min_size(egui::vec2(112.0, 34.0));
                         if ui.add(btn).clicked() || enter_pressed {
-                            let mut p = prompt.profile.clone();
-                            p.username = prompt.username.trim().to_owned();
-                            do_connect = Some((p, prompt.password.clone()));
+                            let uname = prompt.username.trim().to_owned();
+                            if uname.is_empty() {
+                                prompt.validation_error =
+                                    Some("Username must not be empty.".to_owned());
+                            } else {
+                                prompt.validation_error = None;
+                                let mut p = prompt.profile.clone();
+                                p.username = uname;
+                                do_connect = Some((p, prompt.password.clone()));
+                            }
                         }
 
                         if ui
@@ -2330,7 +2359,8 @@ impl RdpClientApp {
                         if res != SessionViewportOutcome::KeepOpen {
                             if res == SessionViewportOutcome::Close {
                                 g.request_disconnect();
-                                child_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                // Hide immediately so no black frame lingers while ROOT prunes the viewport
+                                child_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             }
                             g.pending_outcome = res;
                             // Explicitly wake ViewportId::ROOT because `request_repaint()` inside
@@ -2347,11 +2377,12 @@ impl RdpClientApp {
                     still_open.push(session_arc);
                 }
                 SessionViewportOutcome::Close => {
+                    // Omit `session_arc` from `still_open` and do NOT call
+                    // `ctx.send_viewport_cmd_to(g.viewport_id, ...)` on ROOT, because
+                    // any command targeting `g.viewport_id` re-adds it to ROOT's
+                    // `viewport_output` and blocks `eframe::remove_viewports_not_in`.
                     if let Ok(g) = session_arc.lock() {
                         g.request_disconnect();
-                        if !embedded_mode {
-                            ctx.send_viewport_cmd_to(g.viewport_id, egui::ViewportCommand::Close);
-                        }
                     }
                 }
                 SessionViewportOutcome::TrustCertificate(fp) => {
@@ -2367,8 +2398,12 @@ impl RdpClientApp {
                     self.next_session_seq += 1;
                     if let Ok(mut g) = session_arc.lock() {
                         if let Err(e) = self.spawn_session_worker(ctx, &mut g, Some(fp), seq) {
-                            g.status = SessionWindowStatus::Failed(format!(
-                                "Failed to restart session after trusting certificate: {e}"
+                            g.status = SessionWindowStatus::Failed(ConnectionErrorInfo::simple(
+                                ConnectionErrorCategory::Protocol,
+                                "Session restart failed",
+                                format!(
+                                    "Failed to restart session after trusting certificate: {e}"
+                                ),
                             ));
                         }
                     }
@@ -2392,8 +2427,50 @@ impl RdpClientApp {
                     self.next_session_seq += 1;
                     if let Ok(mut g) = session_arc.lock() {
                         if let Err(e) = self.spawn_session_worker(ctx, &mut g, trusted_fp, seq) {
-                            g.status =
-                                SessionWindowStatus::Failed(format!("Reconnect failed: {e}"));
+                            g.status = SessionWindowStatus::Failed(ConnectionErrorInfo::simple(
+                                ConnectionErrorCategory::Protocol,
+                                "Reconnect failed",
+                                format!("Reconnect failed: {e}"),
+                            ));
+                        }
+                    }
+                    if !embedded_mode {
+                        ctx.request_repaint_of(viewport_id);
+                    }
+                    still_open.push(session_arc);
+                }
+                SessionViewportOutcome::RetryWithCredentials { username, password } => {
+                    let (profile_id, viewport_id) = session_arc
+                        .lock()
+                        .map(|g| (g.profile_id.clone(), g.viewport_id))
+                        .unwrap_or_else(|_| (String::new(), egui::ViewportId::ROOT));
+                    let mut username_changed = false;
+                    let trusted_fp = if let Some(p) =
+                        self.store.profiles.iter_mut().find(|p| p.id == profile_id)
+                    {
+                        if p.username != username {
+                            p.username = username.clone();
+                            username_changed = true;
+                        }
+                        p.trusted_cert_fingerprint.clone()
+                    } else {
+                        None
+                    };
+                    if username_changed {
+                        storage::save_profiles(&self.store);
+                    }
+                    let seq = self.next_session_seq;
+                    self.next_session_seq += 1;
+                    if let Ok(mut g) = session_arc.lock() {
+                        g.session_config.username = username;
+                        g.session_config.password = password;
+                        g.reconnect_attempt = 0;
+                        if let Err(e) = self.spawn_session_worker(ctx, &mut g, trusted_fp, seq) {
+                            g.status = SessionWindowStatus::Failed(ConnectionErrorInfo::simple(
+                                ConnectionErrorCategory::Protocol,
+                                "Sign-in retry failed",
+                                format!("Failed to restart session: {e}"),
+                            ));
                         }
                     }
                     if !embedded_mode {
