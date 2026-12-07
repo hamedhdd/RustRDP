@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
-egui_software_backend = { version = "0.0.2", default-features = false, features = ["std", "winit"] }
+egui_software_backend = { version = "0.0.2", default-features = false, features = ["std", "winit", "rayon"] }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ironrdp = { version = "=0.13.0", features = ["connector", "session", "graphics", "input", "pdu", "core", "cliprdr", "rdpdr", "rdpsnd", "displaycontrol", "dvc", "svc", "qoi", "qoiz"] }

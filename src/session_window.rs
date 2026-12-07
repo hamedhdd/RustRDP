@@ -1020,6 +1020,17 @@ impl ActiveSessionWindow {
     }
 
     fn upload_pending_framebuffer(&mut self, ctx: &egui::Context) {
+        // Use NEAREST filtering in CPU software mode (3-5x faster than software bilinear)
+        // and crisp 1:1 native pixel rendering; LINEAR on GPU when scaled.
+        let tex_opts = if ctx.embed_viewports()
+            || self.is_fullscreen
+            || self.scaling_mode == ScalingMode::OneToOne
+        {
+            TextureOptions::NEAREST
+        } else {
+            TextureOptions::LINEAR
+        };
+
         // Upload at most ONE coalesced dirty-rect or full frame per VSync (zero allocations after warmup)
         match self.framebuffer.take_pending_upload(&mut self.upload_scratch) {
             PendingGpuUpload::Full { width, height } => {
@@ -1031,12 +1042,12 @@ impl ActiveSessionWindow {
                     &self.upload_scratch,
                 );
                 match self.rdp_texture.as_mut() {
-                    Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                    Some(tex) => tex.set(image, tex_opts),
                     None => {
                         self.rdp_texture = Some(ctx.load_texture(
                             format!("rdp_fb_{:?}", self.viewport_id),
                             image,
-                            TextureOptions::LINEAR,
+                            tex_opts,
                         ));
                     }
                 }
@@ -1048,7 +1059,7 @@ impl ActiveSessionWindow {
                         [rect.width, rect.height],
                         &self.upload_scratch,
                     );
-                    tex.set_partial([rect.x, rect.y], patch, TextureOptions::LINEAR);
+                    tex.set_partial([rect.x, rect.y], patch, tex_opts);
                 }
             }
             PendingGpuUpload::None => {}

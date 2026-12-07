@@ -382,7 +382,11 @@ impl RdpClientApp {
                     inner_event_ctx.request_repaint();
 
                     let notify_redraw: Box<dyn Fn() + Send> = Box::new(move || {
-                        repaint_ctx.request_repaint_of(child_viewport_id);
+                        if repaint_ctx.embed_viewports() {
+                            repaint_ctx.request_repaint();
+                        } else {
+                            repaint_ctx.request_repaint_of(child_viewport_id);
+                        }
                     });
                     let sink = Box::new(SharedFramebufferSink::new(
                         framebuffer,

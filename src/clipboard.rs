@@ -19,8 +19,12 @@ use tracing::{debug, info, warn};
 /// Custom registered CLIPRDR format ID announced for `FileGroupDescriptorW`.
 const FILE_GROUP_DESCRIPTOR_W_ID: u32 = 0xC001;
 const FILE_GROUP_DESCRIPTOR_W_NAME: &str = "FileGroupDescriptorW";
-const DOWNLOAD_CHUNK_SIZE: u32 = 256 * 1024; // 256 KiB per FileContentsRequest
-const MAX_UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB safety cap per read
+/// Win32 `FD_PROGRESSUI` (0x00004000): instructs remote Windows Explorer to display
+/// the native file copy progress dialog while streaming `FileContentsRequest` chunks.
+const FD_PROGRESSUI: u32 = 0x0000_4000;
+const FILE_DESCRIPTOR_WIRE_SIZE: usize = 592;
+const DOWNLOAD_CHUNK_SIZE: u32 = 512 * 1024; // 512 KiB per FileContentsRequest
+const MAX_UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB safety cap per read
 const MAX_AUTO_DOWNLOAD_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap for eager remote file staging
 
 /// Actions sent from the clipboard backend/poller into `session.rs` to transmit over `CLIPRDR`.
@@ -71,6 +75,7 @@ enum PendingPasteKind {
 pub struct ClipboardSharedState {
     local_utf16_nul: Mutex<Vec<u8>>,
     local_files: Mutex<Vec<LocalFileEntry>>,
+    cached_upload_file: Mutex<Option<(u32, File)>>,
     last_seq: AtomicU32,
     channel_ready: AtomicBool,
     pending_paste: Mutex<Option<PendingPasteKind>>,
@@ -82,6 +87,7 @@ impl ClipboardSharedState {
         Self {
             local_utf16_nul: Mutex::new(Vec::new()),
             local_files: Mutex::new(Vec::new()),
+            cached_upload_file: Mutex::new(None),
             last_seq: AtomicU32::new(os_clipboard_sequence_number()),
             channel_ready: AtomicBool::new(false),
             pending_paste: Mutex::new(None),
@@ -109,6 +115,9 @@ impl ClipboardSharedState {
         if let Some(paths) = read_os_clipboard_hdrop() {
             let entries = collect_local_file_entries(&paths);
             if !entries.is_empty() {
+                if let Ok(mut fh) = self.cached_upload_file.lock() {
+                    *fh = None;
+                }
                 if let Ok(mut f) = self.local_files.lock() {
                     *f = entries;
                 }
@@ -312,7 +321,7 @@ impl CliprdrBackend for DirectCliprdrBackend {
                 FormatDataResponse::new_error()
             } else {
                 let packed = PackedFileList { files: descriptors };
-                match encode_vec(&packed) {
+                match encode_packed_file_list_with_progress(&packed) {
                     Ok(bytes) => FormatDataResponse::new_data(bytes),
                     Err(err) => {
                         warn!(error = %err, "failed to encode PackedFileList");
@@ -498,34 +507,38 @@ impl CliprdrBackend for DirectCliprdrBackend {
                         }
                     }
                 } else if request.flags.contains(FileContentsFlags::DATA) {
-                    match File::open(&entry.full_path) {
-                        Ok(mut file) => {
-                            if let Err(err) = file.seek(SeekFrom::Start(request.position)) {
-                                warn!(error = %err, "failed to seek local clipboard file");
-                                FileContentsResponse::new_error(request.stream_id)
-                            } else {
-                                let to_read =
-                                    (request.requested_size as usize).min(MAX_UPLOAD_CHUNK_SIZE);
-                                let mut buf = vec![0u8; to_read];
-                                match file.read(&mut buf) {
-                                    Ok(n) => {
-                                        buf.truncate(n);
-                                        FileContentsResponse::new_data_response(
-                                            request.stream_id,
-                                            buf,
-                                        )
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "failed to read local clipboard file");
-                                        FileContentsResponse::new_error(request.stream_id)
-                                    }
+                    let to_read = (request.requested_size as usize).min(MAX_UPLOAD_CHUNK_SIZE);
+                    let mut cached_guard = self.state.cached_upload_file.lock().ok();
+                    let file_res = if let Some(ref mut slot) = cached_guard {
+                        if slot.as_ref().is_none_or(|(idx, _)| *idx != request.index) {
+                            match File::open(&entry.full_path) {
+                                Ok(f) => **slot = Some((request.index, f)),
+                                Err(err) => {
+                                    warn!(path = %entry.full_path.display(), error = %err, "failed to open local clipboard file");
+                                    **slot = None;
                                 }
                             }
                         }
-                        Err(err) => {
-                            warn!(path = %entry.full_path.display(), error = %err, "failed to open local clipboard file");
+                        slot.as_mut().map(|(_, f)| {
+                            f.seek(SeekFrom::Start(request.position))?;
+                            let mut buf = vec![0u8; to_read];
+                            let n = f.read(&mut buf)?;
+                            buf.truncate(n);
+                            Ok::<Vec<u8>, std::io::Error>(buf)
+                        })
+                    } else {
+                        None
+                    };
+
+                    match file_res {
+                        Some(Ok(buf)) => {
+                            FileContentsResponse::new_data_response(request.stream_id, buf)
+                        }
+                        Some(Err(err)) => {
+                            warn!(error = %err, "failed to read local clipboard file");
                             FileContentsResponse::new_error(request.stream_id)
                         }
+                        None => FileContentsResponse::new_error(request.stream_id),
                     }
                 } else {
                     FileContentsResponse::new_error(request.stream_id)
@@ -640,6 +653,24 @@ impl NativeClipboardHost {
     }
 
     pub fn detach_session(&self) {}
+}
+
+/// Encodes a `PackedFileList` and sets the Win32 `FD_PROGRESSUI` (`0x00004000`) flag on every
+/// `FileDescriptor` so remote Windows Explorer displays the native file copy progress dialog.
+pub fn encode_packed_file_list_with_progress(
+    packed: &PackedFileList,
+) -> ironrdp::core::EncodeResult<Vec<u8>> {
+    let mut bytes = encode_vec(packed)?;
+    for i in 0..packed.files.len() {
+        let offset = 4 + i * FILE_DESCRIPTOR_WIRE_SIZE;
+        if offset + 4 <= bytes.len() {
+            let mut flags =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]));
+            flags |= FD_PROGRESSUI;
+            bytes[offset..offset + 4].copy_from_slice(&flags.to_le_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 /// Recursively collects local files/folders into MS-RDPECLIP relative entries.
@@ -1034,5 +1065,20 @@ mod tests {
         assert_eq!(sanitize_relative_path(r"..\escape.exe"), None);
         assert_eq!(sanitize_relative_path(r"C:\Windows\evil.dll"), None);
         assert_eq!(sanitize_relative_path("/etc/passwd"), None);
+    }
+
+    #[test]
+    fn sets_fd_progressui_flag_on_encoded_file_list() {
+        let packed = PackedFileList {
+            files: vec![FileDescriptor {
+                attributes: Some(ClipboardFileAttributes::ARCHIVE),
+                last_write_time: Some(12345),
+                file_size: Some(4096),
+                name: "sample.bin".to_owned(),
+            }],
+        };
+        let bytes = encode_packed_file_list_with_progress(&packed).expect("encode");
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        assert_ne!(flags & FD_PROGRESSUI, 0, "FD_PROGRESSUI must be set");
     }
 }

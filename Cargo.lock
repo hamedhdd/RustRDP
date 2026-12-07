@@ -1503,6 +1503,7 @@ dependencies = [
  "constify",
  "egui",
  "egui-winit",
+ "rayon",
  "softbuffer",
  "strength_reduce",
  "winit",

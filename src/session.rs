@@ -74,7 +74,35 @@ pub async fn run_active_session(
                 };
 
                 match cmd {
-                    SessionCommand::Input(events) => {
+                    SessionCommand::Input(mut events) => {
+                        // Coalesce any immediately queued input batches into a single FastPath write
+                        while let Ok(next) = cmd_rx.try_recv() {
+                            match next {
+                                SessionCommand::Input(more) => events.extend(more),
+                                SessionCommand::SyncClipboardNow => {
+                                    if let Some(ref state) = clipboard_state {
+                                        if let Some(formats) = state.poll_local_clipboard_change() {
+                                            handle_clipboard_action(
+                                                &mut active_stage,
+                                                &mut framed,
+                                                ClipAction::InitiateCopy(formats),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                                SessionCommand::Resize { width, height } => {
+                                    let (adj_w, adj_h) =
+                                        MonitorLayoutEntry::adjust_display_size(width, height);
+                                    if let Some(Ok(frame)) =
+                                        active_stage.encode_resize(adj_w, adj_h, None, None)
+                                    {
+                                        framed.write_all(&frame).await?;
+                                    }
+                                }
+                                SessionCommand::SetMonitorLayout(_) => {}
+                            }
+                        }
                         let outputs = active_stage.process_fastpath_input(&mut image, &events)?;
                         if handle_outputs(
                             &mut framed,

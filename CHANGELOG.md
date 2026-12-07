@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-07
+
+### Fixed
+- **Remote Explorer Copy Progress UI & Faster File Streaming** (`src/clipboard.rs`): set the Win32 `FD_PROGRESSUI` (`0x00004000`) flag on every encoded `FileDescriptor` so remote Windows Explorer displays the native file copy progress dialog (`Copying X items... Y%`), cached the active open `File` handle across sequential `FileContentsRequest` chunks, and bumped chunk sizes (`512 KiB` download / `8 MiB` upload cap).
+- **Major Session Responsiveness & CPU-Mode Performance Improvements** (`Cargo.toml`, `src/gui.rs`, `src/session.rs`, `src/session_window.rs`):
+  - Fixed missed/delayed frame repaints in CPU GDI mode (`notify_redraw` now calls `request_repaint()` on `ViewportId::ROOT` when `embed_viewports()` is active instead of targeting an unmapped child viewport ID).
+  - Enabled multi-core `rayon` parallel tile rasterization in `egui_software_backend` and switched software/fullscreen/1:1 texture sampling to `TextureOptions::NEAREST` (eliminating expensive per-pixel CPU bilinear filtering).
+  - Coalesced immediately queued input commands into single FastPath TCP batches in `src/session.rs`.
+
 ## [0.12.0] - 2026-12-07
 
 ### Added
