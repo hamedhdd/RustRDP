@@ -1803,10 +1803,10 @@ impl RdpClientApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "16-bit color disables RemoteFX — choose 32-bit for smooth video streaming.",
+                                    "RemoteFX automatically negotiates 32-bit color and Desktop Composition when connected.",
                                 )
                                 .size(11.5)
-                                .color(Color32::from_rgb(245, 185, 66)),
+                                .color(TEXT_MUTED),
                             );
                         }
                         if changed {

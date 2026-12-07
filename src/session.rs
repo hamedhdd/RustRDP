@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp::cliprdr::pdu::ClipboardPdu;
 use ironrdp::cliprdr::CliprdrClient;
@@ -29,7 +29,7 @@ use crate::dvc::RdpDvcManager;
 use crate::error::Result;
 use crate::monitors::{build_display_control_layout, MonitorInfo};
 use crate::renderer::{DirtyRect, FramebufferSink};
-use crate::telemetry::SessionTelemetry;
+use crate::telemetry::{session_log, SessionTelemetry};
 
 const MAX_DRAIN_PDUS_PER_WAKE: usize = 64;
 const FRAME_MARKER_SAFETY_FLUSH: Duration = Duration::from_millis(16);
@@ -179,18 +179,18 @@ impl FrameBatchState {
         self.pdus_since_flush = 0;
     }
 
-    fn flush_to_sink(&mut self, image: &DecodedImage, sink: &mut dyn FramebufferSink) {
+    fn flush_to_sink(&mut self, image: &DecodedImage, sink: &mut dyn FramebufferSink) -> bool {
         self.flush_deadline = None;
         self.pdus_since_flush = 0;
 
         let Some(rect) = self.pending_dirty.take() else {
-            return;
+            return false;
         };
 
         let full_w = usize::from(image.width());
         let full_h = usize::from(image.height());
         if full_w == 0 || full_h == 0 {
-            return;
+            return false;
         }
         let x = usize::from(rect.left).min(full_w.saturating_sub(1));
         let y = usize::from(rect.top).min(full_h.saturating_sub(1));
@@ -212,6 +212,51 @@ impl FrameBatchState {
         };
 
         sink.on_region(image.width(), image.height(), image.data(), dirty);
+        true
+    }
+}
+
+struct PerfStats {
+    window_started: Instant,
+    frames_flushed: u32,
+    pdus_processed: u32,
+    rx_bytes: usize,
+    decode_time: Duration,
+}
+
+impl PerfStats {
+    fn new() -> Self {
+        Self {
+            window_started: Instant::now(),
+            frames_flushed: 0,
+            pdus_processed: 0,
+            rx_bytes: 0,
+            decode_time: Duration::ZERO,
+        }
+    }
+
+    fn maybe_log(&mut self, telemetry: &SessionTelemetry) {
+        let elapsed = self.window_started.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+        if self.frames_flushed > 0 {
+            let secs = elapsed.as_secs_f64().max(0.001);
+            let fps = f64::from(self.frames_flushed) / secs;
+            let kbps = (self.rx_bytes as f64 / 1024.0) / secs;
+            let avg_ms =
+                (self.decode_time.as_secs_f64() * 1000.0) / f64::from(self.frames_flushed);
+            session_log(&format!(
+                "Perf (5s): {fps:.1} fps, {} pdus, {kbps:.0} KB/s, avg_decode={avg_ms:.1}ms, codec={}",
+                self.pdus_processed,
+                telemetry.graphics_codec()
+            ));
+        }
+        self.window_started = Instant::now();
+        self.frames_flushed = 0;
+        self.pdus_processed = 0;
+        self.rx_bytes = 0;
+        self.decode_time = Duration::ZERO;
     }
 }
 
@@ -242,6 +287,7 @@ pub async fn run_active_session(
     let mut image = DecodedImage::new(PixelFormat::RgbA32, width, height);
     let mut active_stage = ActiveStage::new(result);
     let mut batch = FrameBatchState::new();
+    let mut perf = PerfStats::new();
     let mut pending_writes: Vec<u8> = Vec::new();
     let mut clip_poll = tokio::time::interval(Duration::from_millis(200));
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -411,7 +457,10 @@ pub async fn run_active_session(
 
             _ = wait_for_flush_deadline(batch.flush_deadline), if batch.flush_deadline.is_some() => {
                 batch.in_frame_marker = false;
-                batch.flush_to_sink(&image, sink.as_mut());
+                if batch.flush_to_sink(&image, sink.as_mut()) {
+                    perf.frames_flushed += 1;
+                }
+                perf.maybe_log(&telemetry);
             }
 
             pdu_res = framed.read_pdu() => {
@@ -449,7 +498,11 @@ pub async fn run_active_session(
                         && (hint.saw_frame_begin || hint.saw_frame_end)
                         && !hint.surface_has_pixels;
 
+                    perf.pdus_processed += 1;
+                    perf.rx_bytes += payload.len();
+                    let decode_started = Instant::now();
                     let outputs = active_stage.process(&mut image, action, &payload)?;
+                    perf.decode_time += decode_started.elapsed();
                     if is_fastpath && !hint.saw_frame_begin {
                         let has_frame_ack = outputs.iter().any(|o| matches!(
                             o,
@@ -515,14 +568,19 @@ pub async fn run_active_session(
 
                 if frame_end_observed {
                     batch.in_frame_marker = false;
-                    batch.flush_to_sink(&image, sink.as_mut());
+                    if batch.flush_to_sink(&image, sink.as_mut()) {
+                        perf.frames_flushed += 1;
+                    }
                 } else if !batch.in_frame_marker && batch.pending_dirty.is_some() {
                     if !batch.sent_initial_full_frame || batch.pdus_since_flush >= BITMAP_FORCE_FLUSH_PDUS {
-                        batch.flush_to_sink(&image, sink.as_mut());
+                        if batch.flush_to_sink(&image, sink.as_mut()) {
+                            perf.frames_flushed += 1;
+                        }
                     } else if batch.flush_deadline.is_none() {
                         batch.flush_deadline = Some(tokio::time::Instant::now() + BITMAP_MICRO_BATCH_WINDOW);
                     }
                 }
+                perf.maybe_log(&telemetry);
             }
         }
     }

@@ -17,7 +17,7 @@ use ironrdp::pdu::rdp::capability_sets::{
     MajorPlatformType, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer, RfxICap,
     RfxICapFlags,
 };
-use ironrdp::pdu::rdp::client_info::TimezoneInfo;
+use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, TokioFramed};
@@ -33,7 +33,7 @@ const TCP_SEND_BUFFER_BYTES: u32 = 512 * 1024;
 use crate::audio::{append_audio_diag, AudioPlayer, WinAudioPlaybackDvc, WinAudioRdpsndChannel};
 use crate::config::{AudioMode, RdpConfig};
 use crate::drive::LocalDriveBackend;
-use crate::dvc::RdpDvcManager;
+use crate::dvc::{EchoDvc, RdpDvcManager};
 use crate::error::{RdpClientError, Result};
 use crate::network::DirectNetworkClient;
 use crate::telemetry::{session_log, SessionTelemetry};
@@ -48,8 +48,8 @@ pub struct ConnectedSession {
 }
 
 /// Builds explicit client codec capabilities so modern Windows hosts accept
-/// RemoteFX video/image tiles (`CARDP_CAPS_CAPTURE_NON_CAC`, `CODEC_MODE`, `RLGR3` + `RLGR1`)
-/// alongside optional QOI/QOIZ codecs instead of falling back to slow BitmapUpdate strips.
+/// RemoteFX video mode (`CARDP_CAPS_CAPTURE_NON_CAC`, `RfxICapFlags::empty()`, `RLGR3` + `RLGR1`)
+/// alongside optional QOI/QOIZ codecs instead of falling back to slow `RLE 16-bit` strips.
 pub fn build_client_codecs(remotefx: bool) -> BitmapCodecs {
     if !remotefx {
         return client_codecs_capabilities(&["remotefx:off"]).unwrap_or_default();
@@ -64,11 +64,12 @@ pub fn build_client_codecs(remotefx: bool) -> BitmapCodecs {
                 capture_flags: CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC,
                 caps_data: RfxCaps(RfxCapset(vec![
                     RfxICap {
-                        flags: RfxICapFlags::CODEC_MODE,
+                        // Video mode (flags=0x00 per [MS-RDPRFX] 2.2.1.1.1.1.1) for continuous motion.
+                        flags: RfxICapFlags::empty(),
                         entropy_bits: EntropyBits::Rlgr3,
                     },
                     RfxICap {
-                        flags: RfxICapFlags::CODEC_MODE,
+                        flags: RfxICapFlags::empty(),
                         entropy_bits: EntropyBits::Rlgr1,
                     },
                 ])),
@@ -81,6 +82,17 @@ pub fn build_client_codecs(remotefx: bool) -> BitmapCodecs {
 /// Builds the IronRDP `Config` from validated `RdpConfig`.
 pub fn build_connector_config(cfg: &RdpConfig) -> Config {
     let (enable_tls, enable_credssp) = cfg.security_flags();
+    // Per [MS-RDPRFX] / FreeRDP `/rfx`, Windows refuses RemoteFX unless 32-bit color AND
+    // Desktop Composition are advertised.
+    let color_depth = if cfg.experience.remotefx {
+        32
+    } else {
+        cfg.color_depth.bits()
+    };
+    let mut performance_flags = cfg.experience.to_performance_flags();
+    if cfg.experience.remotefx {
+        performance_flags |= PerformanceFlags::ENABLE_DESKTOP_COMPOSITION;
+    }
 
     Config {
         desktop_size: DesktopSize {
@@ -104,7 +116,7 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         ime_file_name: String::new(),
         bitmap: Some(BitmapConfig {
             lossy_compression: cfg.experience.lossy_compression,
-            color_depth: cfg.color_depth.bits(),
+            color_depth,
             codecs: build_client_codecs(cfg.experience.remotefx),
         }),
         dig_product_id: String::new(),
@@ -114,7 +126,7 @@ pub fn build_connector_config(cfg: &RdpConfig) -> Config {
         request_data: None,
         autologon: true,
         enable_audio_playback: cfg.resources.audio_mode == AudioMode::PlayLocal,
-        performance_flags: cfg.experience.to_performance_flags(),
+        performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         // Use the local PC hardware cursor directly (zero latency, no double cursor,
@@ -230,35 +242,33 @@ pub async fn connect_rdp(
         info!("enabled zero-drive companion RDPDR channel for Windows audio initialization");
     }
 
-    // Dynamic virtual channels (`DRDYNVC` with CapsVersion::V2): Display Control & Audio DVC
+    // Dynamic virtual channels (`DRDYNVC` with CapsVersion::V2): ECHO RTT, Display Control & Audio DVC
     let needs_disp = cfg.resources.dynamic_resize || cfg.monitor_layout.len() > 1;
-    if needs_disp || audio_player.is_some() {
-        let mut dvc = RdpDvcManager::new(Arc::clone(&telemetry));
-        if needs_disp {
-            let initial_monitors = cfg.monitor_layout.clone();
-            dvc = dvc.with_dynamic_channel(DisplayControlClient::new(move |_caps| {
-                if initial_monitors.len() > 1 {
-                    if let Some(layout) =
-                        crate::monitors::build_display_control_layout(&initial_monitors)
-                    {
-                        let pdu: DisplayControlPdu = layout.into();
-                        return Ok(vec![Box::new(pdu) as DvcMessage]);
-                    }
+    let mut dvc = RdpDvcManager::new(Arc::clone(&telemetry)).with_dynamic_channel(EchoDvc);
+    if needs_disp {
+        let initial_monitors = cfg.monitor_layout.clone();
+        dvc = dvc.with_dynamic_channel(DisplayControlClient::new(move |_caps| {
+            if initial_monitors.len() > 1 {
+                if let Some(layout) =
+                    crate::monitors::build_display_control_layout(&initial_monitors)
+                {
+                    let pdu: DisplayControlPdu = layout.into();
+                    return Ok(vec![Box::new(pdu) as DvcMessage]);
                 }
-                Ok(Vec::new())
-            }));
-            info!(
-                monitors = cfg.monitor_layout.len(),
-                "enabled DISP dynamic display / multi-monitor channel"
-            );
-        }
-        if let Some(player) = audio_player {
-            dvc = dvc
-                .with_dynamic_channel(WinAudioPlaybackDvc::with_player(player))
-                .with_channel_alias("AUDIO_PLAYBACK_LOSSY_DVC", WinAudioPlaybackDvc::CHANNEL_NAME);
-        }
-        connector = connector.with_static_channel(dvc);
+            }
+            Ok(Vec::new())
+        }));
+        info!(
+            monitors = cfg.monitor_layout.len(),
+            "enabled DISP dynamic display / multi-monitor channel"
+        );
     }
+    if let Some(player) = audio_player {
+        dvc = dvc
+            .with_dynamic_channel(WinAudioPlaybackDvc::with_player(player))
+            .with_channel_alias("AUDIO_PLAYBACK_LOSSY_DVC", WinAudioPlaybackDvc::CHANNEL_NAME);
+    }
+    connector = connector.with_static_channel(dvc);
 
     // Phase 1: X.224 Connection Request / Confirm
     let should_upgrade = timeout(
@@ -351,7 +361,7 @@ mod tests {
     use ironrdp::pdu::rdp::capability_sets::{CodecId, CODEC_ID_REMOTEFX};
 
     #[test]
-    fn remotefx_capabilities_include_non_cac_codec_mode_and_rlgr_entropies() {
+    fn remotefx_capabilities_include_non_cac_video_mode_and_rlgr_entropies() {
         let codecs = build_client_codecs(true);
         let bytes = encode_vec(&codecs).expect("encode codecs");
         let decoded: BitmapCodecs = decode(&bytes).expect("decode codecs");
@@ -374,8 +384,36 @@ mod tests {
             .contains(CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC));
         let icaps = &rfx.1.caps_data.0 .0;
         assert_eq!(icaps.len(), 2);
-        assert!(icaps.iter().all(|c| c.flags.contains(RfxICapFlags::CODEC_MODE)));
+        assert!(icaps.iter().all(|c| c.flags.is_empty()));
         assert!(icaps.iter().any(|c| c.entropy_bits == EntropyBits::Rlgr3));
         assert!(icaps.iter().any(|c| c.entropy_bits == EntropyBits::Rlgr1));
+    }
+
+    #[test]
+    fn remotefx_enforces_32bpp_and_desktop_composition_even_on_16bit_modem() {
+        use crate::config::{BandwidthPreset, ColorDepth, LocalResourcesConfig, SecurityMode};
+
+        let cfg = RdpConfig::build(
+            "192.0.2.10",
+            3389,
+            "alice".to_owned(),
+            "secret".to_owned(),
+            None,
+            1920,
+            1080,
+            ColorDepth::HighColor16,
+            SecurityMode::Auto,
+            BandwidthPreset::Modem.experience_defaults(),
+            LocalResourcesConfig::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("valid config");
+
+        let built = build_connector_config(&cfg);
+        assert_eq!(built.bitmap.expect("bitmap").color_depth, 32);
+        assert!(built
+            .performance_flags
+            .contains(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION));
     }
 }

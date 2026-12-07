@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use ironrdp::core::AsAny;
+use ironrdp::core::{ensure_size, AsAny, Encode, EncodeResult, WriteCursor};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::{DisplayControlMonitorLayout, DisplayControlPdu};
 use ironrdp::dvc::pdu::{
     CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus,
     DrdynvcClientPdu,
 };
-use ironrdp::dvc::{encode_dvc_messages, DvcMessage, DvcProcessor};
+use ironrdp::dvc::{encode_dvc_messages, DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
 use ironrdp::graphics::zgfx::Decompressor as ZgfxDecompressor;
 use ironrdp::pdu::gcc::ChannelName;
 use ironrdp::pdu::PduResult;
@@ -197,6 +197,7 @@ impl RdpDvcManager {
         let nul_pos = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         let wire_name = String::from_utf8_lossy(&rest[..nul_pos]).into_owned();
         let canonical = self.resolve_canonical_name(&wire_name);
+        let is_alias = wire_name.to_ascii_lowercase() != canonical;
 
         let mut responses = Vec::new();
         if !self.cap_handshake_done {
@@ -204,15 +205,21 @@ impl RdpDvcManager {
         }
 
         let (status, start_msgs) = if let Some(reg) = self.channels.get_mut(&canonical) {
-            reg.channel_id = Some(channel_id);
-            reg.reset_reassembly();
-            self.id_to_name.insert(channel_id, canonical.clone());
+            if is_alias && reg.channel_id.is_some() {
+                // Keep primary DVC channel ID intact instead of letting a fallback alias
+                // (such as AUDIO_PLAYBACK_LOSSY_DVC after AUDIO_PLAYBACK_DVC) clobber it.
+                (CreationStatus::NO_LISTENER, Vec::new())
+            } else {
+                reg.channel_id = Some(channel_id);
+                reg.reset_reassembly();
+                self.id_to_name.insert(channel_id, canonical.clone());
 
-            match reg.processor.start(channel_id) {
-                Ok(msgs) => (CreationStatus::OK, msgs),
-                Err(err) => {
-                    warn!(channel = %wire_name, error = %err, "DVC start() failed");
-                    (CreationStatus::OK, Vec::new())
+                match reg.processor.start(channel_id) {
+                    Ok(msgs) => (CreationStatus::OK, msgs),
+                    Err(err) => {
+                        warn!(channel = %wire_name, error = %err, "DVC start() failed");
+                        (CreationStatus::OK, Vec::new())
+                    }
                 }
             }
         } else {
@@ -418,6 +425,59 @@ impl SvcProcessor for RdpDvcManager {
 
 impl SvcClientProcessor for RdpDvcManager {}
 
+#[derive(Debug, Clone)]
+struct RawDvcBytes(Vec<u8>);
+
+impl Encode for RawDvcBytes {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.0.len());
+        dst.write_slice(&self.0);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "RawDvcBytes"
+    }
+
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl DvcEncode for RawDvcBytes {}
+
+/// `[MS-RDPEECO]` Dynamic Virtual Channel RTT probe listener (`ECHO`).
+/// Echoes server probe payloads verbatim so Windows tracks real LAN/WAN latency instead of
+/// falling back to conservative bitmap throttling.
+#[derive(Debug, Default)]
+pub struct EchoDvc;
+
+impl AsAny for EchoDvc {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl DvcProcessor for EchoDvc {
+    fn channel_name(&self) -> &str {
+        "ECHO"
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        Ok(vec![Box::new(RawDvcBytes(payload.to_vec())) as DvcMessage])
+    }
+}
+
+impl DvcClientProcessor for EchoDvc {}
+
 fn read_field_val(field_type: u8, bytes: &[u8]) -> Option<(u32, &[u8])> {
     match field_type {
         0 => bytes.first().map(|&b| (u32::from(b), &bytes[1..])),
@@ -489,11 +549,12 @@ mod tests {
     }
 
     #[test]
-    fn routes_audio_and_lossy_alias_reassembles_fragmented_data_and_closes() {
+    fn routes_audio_and_echoes_and_guards_lossy_alias() {
         let telemetry = Arc::new(SessionTelemetry::new(true, true));
         let received = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(Mutex::new(false));
         let mut mgr = RdpDvcManager::new(Arc::clone(&telemetry))
+            .with_dynamic_channel(EchoDvc)
             .with_dynamic_channel(TestEchoDvc {
                 name: "AUDIO_PLAYBACK_DVC",
                 received: Arc::clone(&received),
@@ -501,28 +562,44 @@ mod tests {
             })
             .with_channel_alias("AUDIO_PLAYBACK_LOSSY_DVC", "AUDIO_PLAYBACK_DVC");
 
-        // Server opens AUDIO_PLAYBACK_LOSSY_DVC with channel_id = 7 (1-byte cbId)
-        let mut create = vec![DYNVC_CMD_CREATE << 4, 7];
-        create.extend_from_slice(b"AUDIO_PLAYBACK_LOSSY_DVC\0");
-        let create_replies = mgr.process(&create).expect("create");
-        // CapsResponse (implicit because handshake not done yet) + CreateResponse
-        assert_eq!(create_replies.len(), 2);
-        assert!(telemetry.dvc_summary().contains("AUDIO_PLAYBACK_LOSSY_DVC (#7)"));
+        // Primary AUDIO_PLAYBACK_DVC opens on channel 16 -> accepted
+        let mut create_primary = vec![DYNVC_CMD_CREATE << 4, 16];
+        create_primary.extend_from_slice(b"AUDIO_PLAYBACK_DVC\0");
+        assert_eq!(mgr.process(&create_primary).expect("create primary").len(), 2);
+        assert!(telemetry.dvc_summary().contains("AUDIO_PLAYBACK_DVC (#16)"));
 
-        // Send DataFirst (total len = 6, first 3 bytes)
-        let mut first = vec![(DYNVC_CMD_DATA_FIRST << 4), 7, 6];
+        // Fallback AUDIO_PLAYBACK_LOSSY_DVC on channel 10 must be rejected while primary is active
+        let mut create_lossy = vec![DYNVC_CMD_CREATE << 4, 10];
+        create_lossy.extend_from_slice(b"AUDIO_PLAYBACK_LOSSY_DVC\0");
+        let lossy_reply = mgr.process(&create_lossy).expect("create lossy");
+        let encoded_lossy =
+            ironrdp::svc::client_encode_svc_messages(lossy_reply, 1006, 1002).expect("encode");
+        // CreationStatus::NO_LISTENER (0xC0000001 LE -> 01 00 00 C0)
+        assert!(encoded_lossy.ends_with(&[0x01, 0x00, 0x00, 0xC0]));
+
+        // Data arriving on primary channel 16 still dispatches properly
+        let mut first = vec![DYNVC_CMD_DATA_FIRST << 4, 16, 6];
         first.extend_from_slice(&[1, 2, 3]);
         assert!(mgr.process(&first).expect("data first").is_empty());
-        assert!(received.lock().unwrap().is_empty());
-
-        // Send Data (last 3 bytes) -> triggers dispatch
-        let mut next = vec![DYNVC_CMD_DATA << 4, 7];
+        let mut next = vec![DYNVC_CMD_DATA << 4, 16];
         next.extend_from_slice(&[4, 5, 6]);
         assert!(mgr.process(&next).expect("data next").is_empty());
         assert_eq!(received.lock().unwrap().as_slice(), &[vec![1, 2, 3, 4, 5, 6]]);
 
-        // Close channel
-        let close = [DYNVC_CMD_CLOSE << 4, 7];
+        // ECHO channel echoes payload bytes back verbatim
+        let mut create_echo = vec![DYNVC_CMD_CREATE << 4, 9];
+        create_echo.extend_from_slice(b"ECHO\0");
+        assert_eq!(mgr.process(&create_echo).expect("create echo").len(), 1);
+        let mut echo_req = vec![DYNVC_CMD_DATA << 4, 9];
+        echo_req.extend_from_slice(b"PING");
+        let echo_replies = mgr.process(&echo_req).expect("echo");
+        assert_eq!(echo_replies.len(), 1);
+        let encoded_echo =
+            ironrdp::svc::client_encode_svc_messages(echo_replies, 1006, 1002).expect("encode echo");
+        assert!(encoded_echo.ends_with(b"PING"));
+
+        // Close primary audio channel
+        let close = [DYNVC_CMD_CLOSE << 4, 16];
         let close_replies = mgr.process(&close).expect("close");
         assert_eq!(close_replies.len(), 1);
         assert!(*closed.lock().unwrap());

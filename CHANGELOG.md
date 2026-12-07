@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] - 2026-12-07
+
+### Added
+- **`ECHO` DVC (`[MS-RDPEECO]`) & 5-Second Performance Telemetry (`src/dvc.rs`, `src/connector.rs`, `src/session.rs`)**:
+  - Registered `EchoDvc` on `RdpDvcManager` so Windows hosts measure real RTT over DVC instead of falling back to conservative bandwidth throttling.
+  - Added rolling 5-second FPS, PDU count, KB/s bandwidth, and average decode time logging (`Perf (5s): ...`) in `%APPDATA%\RustRDP\session.log`.
+
+### Fixed
+- **Unlock True 32-Bit RemoteFX Video Mode (`src/connector.rs`, `src/config.rs`, `src/gui.rs`)**:
+  - Identified from `session.log` (`First active graphics codec observed: RLE 16-bit`) that Windows rejects RemoteFX whenever a profile uses 16-bit color (`Modem` preset) or disables `PerformanceFlags::ENABLE_DESKTOP_COMPOSITION`.
+  - Updated `build_connector_config` to enforce 32-bit color depth (`WANT_32_BPP_SESSION`) and `PerformanceFlags::ENABLE_DESKTOP_COMPOSITION` whenever RemoteFX is enabled, switched `RfxICap` to Video Mode (`RfxICapFlags::empty()`, `0x00`), and updated `BandwidthPreset` defaults so presets never silently force 16-bit `RLE` downgrades.
+- **Protect Primary Audio DVC from Lossy Alias Overwrite (`src/dvc.rs`)**:
+  - Guarded `RdpDvcManager::handle_create_req` so opening `AUDIO_PLAYBACK_LOSSY_DVC` is rejected (`CreationStatus::NO_LISTENER`) whenever `AUDIO_PLAYBACK_DVC` is already active, preventing its channel ID from being overwritten.
+
 ## [0.16.0] - 2026-12-07
 
 ### Added

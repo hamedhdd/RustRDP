@@ -58,7 +58,7 @@ impl BandwidthPreset {
             Self::BroadbandHigh => ExperienceConfig {
                 desktop_background: false,
                 font_smoothing: true,
-                desktop_composition: false,
+                desktop_composition: true,
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: true,
@@ -68,7 +68,7 @@ impl BandwidthPreset {
             Self::BroadbandLow => ExperienceConfig {
                 desktop_background: false,
                 font_smoothing: true,
-                desktop_composition: false,
+                desktop_composition: true,
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: false,
@@ -78,7 +78,7 @@ impl BandwidthPreset {
             Self::Modem => ExperienceConfig {
                 desktop_background: false,
                 font_smoothing: false,
-                desktop_composition: false,
+                desktop_composition: true,
                 full_window_drag: false,
                 menu_animations: false,
                 visual_styles: false,
@@ -90,10 +90,7 @@ impl BandwidthPreset {
     }
 
     pub fn recommended_color_depth(self) -> ColorDepth {
-        match self {
-            Self::Modem => ColorDepth::HighColor16,
-            _ => ColorDepth::TrueColor32,
-        }
+        ColorDepth::TrueColor32
     }
 }
 
