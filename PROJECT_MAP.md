@@ -6,6 +6,7 @@
 rust-rdp-client/
 ├── .cargo/config.toml  # Static CRT (+crt-static) on x86_64-pc-windows-msvc for zero VC++ Redistributable dependency
 ├── assets/
+│   ├── banner.jpg      # Hero banner image displayed at the top of README.md
 │   ├── icon_256.png    # Embedded 256×256 transparent Fluent 2 app icon for runtime window viewports
 │   └── RustRDP.ico     # Multi-size (16..256px) Windows icon embedded into RustRDP.exe
 ├── build.rs            # Embeds assets/RustRDP.ico and PE product metadata into RustRDP.exe via winresource

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="RustRDP — Pure-Rust Remote Desktop Client" width="100%" />
+</p>
+
 # RustRDP
 
 A 100% pure-Rust Remote Desktop Protocol (RDP) client (`RustRDP.exe`) powered by [IronRDP](https://github.com/Devolutions/IronRDP), `tokio`, `rustls`, `eframe`/`wgpu`, and a built-in pure-Rust CPU GDI fallback (`egui_software_backend` + `softbuffer`). It does **not** use Windows `mstsc.exe`, `mstscax.dll`, ActiveX/COM RDP controls, or FreeRDP C libraries.
