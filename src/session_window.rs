@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,10 @@ use crate::artwork::{
     draw_close_icon, draw_fullscreen_icon, draw_minimize_icon, draw_pin_icon,
     draw_restore_window_icon, draw_scale_mode_icon, draw_signal_bars_icon, load_app_icon,
 };
-use crate::config::{RdpConfig, SecurityMode};
+use crate::config::{KeyboardHookMode, RdpConfig, SecurityMode};
 use crate::error::{ConnectionErrorCategory, ConnectionErrorInfo};
 use crate::input::InputTranslator;
+use crate::keyboard_hook;
 use crate::monitors::{MonitorInfo, VirtualDesktopBounds};
 use crate::renderer::{PendingColorImage, SharedFramebuffer};
 use crate::session::SessionCommand;
@@ -113,6 +115,11 @@ pub struct ActiveSessionWindow {
     pub telemetry: Arc<SessionTelemetry>,
     pub pending_outcome: SessionViewportOutcome,
 
+    session_seq: u64,
+    hook_toggle_fullscreen: Arc<AtomicBool>,
+    hook_capturing_all: bool,
+    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+
     rdp_texture: Option<TextureHandle>,
     translator: InputTranslator,
     prev_modifiers: egui::Modifiers,
@@ -193,6 +200,10 @@ impl ActiveSessionWindow {
             direct_blit_target: None,
             telemetry,
             pending_outcome: SessionViewportOutcome::KeepOpen,
+            session_seq,
+            hook_toggle_fullscreen: Arc::new(AtomicBool::new(false)),
+            hook_capturing_all: false,
+            wake_ui: None,
             rdp_texture: None,
             translator: InputTranslator::default(),
             prev_modifiers: egui::Modifiers::NONE,
@@ -241,7 +252,63 @@ impl ActiveSessionWindow {
     }
 
     pub fn request_disconnect(&self) {
+        keyboard_hook::clear_capture_target(self.session_seq);
         let _ = self.cmd_tx.send(SessionCommand::Disconnect);
+    }
+
+    fn release_all_keyboard_input(&mut self) {
+        keyboard_hook::clear_capture_target(self.session_seq);
+        self.hook_capturing_all = false;
+        self.prev_modifiers = egui::Modifiers::NONE;
+        let released = self.translator.release_all();
+        if !released.is_empty() {
+            let _ = self.cmd_tx.send(SessionCommand::Input(released));
+        }
+    }
+
+    fn sync_keyboard_capture(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+        let window_focused = if ctx.embed_viewports() {
+            ctx.input(|i| i.viewport().focused != Some(false))
+        } else {
+            ctx.input(|i| i.viewport().focused == Some(true))
+        };
+
+        if !window_focused || self.show_connection_info || wants_kb {
+            self.release_all_keyboard_input();
+            return;
+        }
+
+        let wake = Arc::clone(self.wake_ui.get_or_insert_with(|| {
+            let wake_ctx = ctx.clone();
+            let vp_id = self.viewport_id;
+            Arc::new(move || {
+                if wake_ctx.embed_viewports() {
+                    wake_ctx.request_repaint();
+                } else {
+                    wake_ctx.request_repaint_of(vp_id);
+                }
+            })
+        }));
+
+        let capture_os_combos = match self.session_config.resources.keyboard_mode {
+            KeyboardHookMode::OnRemote => true,
+            KeyboardHookMode::OnlyFullScreen => self.is_fullscreen,
+            KeyboardHookMode::OnLocal => false,
+        };
+        let expected_title = (!ctx.embed_viewports()).then_some(self.title.as_str());
+        self.hook_capturing_all = keyboard_hook::sync_capture_target(
+            self.session_seq,
+            expected_title,
+            &self.cmd_tx,
+            capture_os_combos,
+            &self.hook_toggle_fullscreen,
+            wake,
+        );
+        if self.hook_capturing_all {
+            // Drain any stale egui fallback modifiers when hook owns keyboard
+            self.prev_modifiers = egui::Modifiers::NONE;
+        }
     }
 
     pub fn exit_fullscreen_if_needed(&mut self, ctx: &egui::Context) {
@@ -371,6 +438,7 @@ impl ActiveSessionWindow {
         let mut outcome = SessionViewportOutcome::KeepOpen;
         match self.status.clone() {
             SessionWindowStatus::Connecting => {
+                self.release_all_keyboard_input();
                 let mut keep_open = true;
                 self.render_connecting_screen(ctx, &mut keep_open);
                 if !keep_open {
@@ -446,6 +514,10 @@ impl ActiveSessionWindow {
             if embedded {
                 self.render_embedded_session(ctx, &mut outcome);
                 return;
+            }
+
+            if !matches!(self.status, SessionWindowStatus::Connected) {
+                self.release_all_keyboard_input();
             }
 
             match self.status.clone() {
@@ -1226,10 +1298,13 @@ impl ActiveSessionWindow {
                 }
             }
             SessionWindowStatus::Connected => {
-                let toggle_fs_shortcut = ctx.input(|i| {
-                    i.key_pressed(egui::Key::F11)
-                        || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
-                });
+                self.sync_keyboard_capture(ctx);
+                let hook_fs = self.hook_toggle_fullscreen.swap(false, Ordering::AcqRel);
+                let toggle_fs_shortcut = hook_fs
+                    || ctx.input(|i| {
+                        i.key_pressed(egui::Key::F11)
+                            || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
+                    });
 
                 self.upload_pending_framebuffer(ctx);
                 self.update_fullscreen_bar_visibility(ctx);
@@ -1303,6 +1378,7 @@ impl ActiveSessionWindow {
 
                 if should_minimize {
                     self.show_connection_info = false;
+                    self.release_all_keyboard_input();
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
                 if toggle_fullscreen {
@@ -1695,10 +1771,13 @@ impl ActiveSessionWindow {
     }
 
     fn render_active_desktop(&mut self, ctx: &egui::Context, keep_open: &mut bool) {
-        let toggle_fs_shortcut = ctx.input(|i| {
-            i.key_pressed(egui::Key::F11)
-                || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
-        });
+        self.sync_keyboard_capture(ctx);
+        let hook_fs = self.hook_toggle_fullscreen.swap(false, Ordering::AcqRel);
+        let toggle_fs_shortcut = hook_fs
+            || ctx.input(|i| {
+                i.key_pressed(egui::Key::F11)
+                    || (i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F))
+            });
         if toggle_fs_shortcut {
             self.show_connection_info = false;
             self.set_borderless_fullscreen(ctx, !self.is_fullscreen);
@@ -1747,6 +1826,7 @@ impl ActiveSessionWindow {
 
         if should_minimize {
             self.show_connection_info = false;
+            self.release_all_keyboard_input();
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
         if toggle_fullscreen {
@@ -2048,6 +2128,30 @@ impl ActiveSessionWindow {
                                 true,
                             );
                         }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Send Ctrl+Alt+Del")
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(CONTROL_BG)
+                                    .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                                    .corner_radius(CornerRadius::same(4)),
+                                )
+                                .on_hover_text("Send Secure Attention Sequence (Ctrl+Alt+End)")
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(SessionCommand::Input(
+                                    keyboard_hook::build_ctrl_alt_del_sequence(),
+                                ));
+                                self.show_connection_info = false;
+                            }
+                        });
                     });
             });
 
@@ -2076,6 +2180,12 @@ impl ActiveSessionWindow {
             pending.extend(
                 self.translator
                     .on_modifier(Scancode::from_u8(false, 0x38), target.alt),
+            );
+        }
+        if target.command != self.prev_modifiers.command {
+            pending.extend(
+                self.translator
+                    .on_modifier(Scancode::from_u8(true, 0x5B), target.command),
             );
         }
         self.prev_modifiers = target;
@@ -2117,7 +2227,8 @@ impl ActiveSessionWindow {
         let mut coalesced_move: Option<(u16, u16)> = None;
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
-        let keyboard_active = has_focus || self.is_fullscreen || !ctx.wants_keyboard_input();
+        let keyboard_active = !self.hook_capturing_all
+            && (has_focus || self.is_fullscreen || !ctx.wants_keyboard_input());
 
         // Always sync modifier state BEFORE key events so combos (Ctrl+A, Alt+F4, Shift+Tab, etc.)
         // arrive on the remote PC with the modifier already held down.
@@ -2176,7 +2287,13 @@ impl ActiveSessionWindow {
                     modifiers: ev_mods,
                     ..
                 } => {
-                    let effective_key = physical_key.unwrap_or(key);
+                    let raw_effective = physical_key.unwrap_or(key);
+                    let effective_key =
+                        if ev_mods.ctrl && ev_mods.alt && raw_effective == egui::Key::End {
+                            egui::Key::Delete
+                        } else {
+                            raw_effective
+                        };
                     if skip_fullscreen_keys
                         && (effective_key == egui::Key::F11 || effective_key == egui::Key::F)
                     {
@@ -2318,4 +2435,10 @@ fn info_kv_row(ui: &mut egui::Ui, label: &str, value: &str, monospace: bool) {
         });
     });
     ui.add_space(3.0);
+}
+
+impl Drop for ActiveSessionWindow {
+    fn drop(&mut self) {
+        keyboard_hook::clear_capture_target(self.session_seq);
+    }
 }

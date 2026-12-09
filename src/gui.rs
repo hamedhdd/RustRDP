@@ -14,7 +14,9 @@ use crate::artwork::{
     draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
 };
 use crate::clipboard::NativeClipboardHost;
-use crate::config::{AudioMode, BandwidthPreset, CliArgs, ColorDepth, RdpConfig, SecurityMode};
+use crate::config::{
+    AudioMode, BandwidthPreset, CliArgs, ColorDepth, KeyboardHookMode, RdpConfig, SecurityMode,
+};
 use crate::connector::connect_rdp;
 use crate::error::{
     classify_connection_error, ConnectionErrorCategory, ConnectionErrorInfo, RdpClientError, Result,
@@ -1718,6 +1720,31 @@ impl RdpClientApp {
                                     }
                                 });
                         });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Windows key combinations")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(8.0);
+                            egui::ComboBox::from_id_salt("editor_keyboard_mode")
+                                .width(220.0)
+                                .selected_text(editor.profile.resources.keyboard_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        KeyboardHookMode::OnRemote,
+                                        KeyboardHookMode::OnlyFullScreen,
+                                        KeyboardHookMode::OnLocal,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut editor.profile.resources.keyboard_mode,
+                                            mode,
+                                            mode.label(),
+                                        );
+                                    }
+                                });
+                        });
                     });
                 }
                 EditorTab::Experience => {
@@ -2135,11 +2162,25 @@ impl RdpClientApp {
         ui.add_space(12.0);
 
         draw_fluent_card(ui, "Keyboard shortcuts", |ui| {
-            draw_shortcut_row(ui, "F11", "Toggle borderless full screen in RDP window");
+            draw_shortcut_row(
+                ui,
+                "Ctrl+Alt+End",
+                "Send Ctrl+Alt+Del (Secure Attention Sequence) to remote PC",
+            );
+            draw_shortcut_row(
+                ui,
+                "Ctrl+Alt+Pause",
+                "Toggle borderless full screen in RDP window",
+            );
             draw_shortcut_row(
                 ui,
                 "Ctrl+Alt+F",
                 "Toggle borderless full screen in RDP window",
+            );
+            draw_shortcut_row(
+                ui,
+                "Alt+Tab / Win",
+                "Forwarded directly to remote PC (configurable per PC in Local resources)",
             );
             draw_shortcut_row(ui, "Enter", "Connect from password prompt");
         });

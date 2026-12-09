@@ -14,6 +14,7 @@ mod graphics;
 mod gui;
 mod h264_mf;
 mod input;
+mod keyboard_hook;
 mod monitors;
 mod network;
 mod rdp_file;

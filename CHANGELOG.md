@@ -5,9 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.18.0] - 2026-12-09
 
 ### Added
+- **Native Win32 Low-Level Keyboard Hook (`WH_KEYBOARD_LL`) & System Key Combinations (`src/keyboard_hook.rs`, `src/config.rs`, `src/rdp_file.rs`, `src/gui.rs`, `src/session_window.rs`)**:
+  - Installed a dedicated low-level Windows keyboard hook thread (`WH_KEYBOARD_LL`) forwarding OS-intercepted combinations directly to the active remote desktop via XT Set-1 scancodes (`Alt+Tab`, `Alt+Shift+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Win` / `Win+*`, `Ctrl+Esc`, `Ctrl+Shift+Esc`, `PrintScreen`, `Pause/Break`, `Apps/Menu`, `Right Alt`/`AltGr`, `Right Ctrl`, `Right Shift`, `NumLock`, and lock-key LED synchronization via `GetKeyState` on activation).
+  - Normalized Win32 `LLKHF_EXTENDED` hardware quirks (`RShift` `0x36`, `NumLock` `0x45`), automatically released all held remote keys cleanly (`release_all`) whenever focus leaves the session window, a popover opens, or the window minimizes/disconnects, and disabled duplicate `egui` key forwarding while the hook is active.
+  - Added **`Ctrl+Alt+End` → Remote `Ctrl+Alt+Del` (`SAS`)** translation across every keyboard mode (including `HookKeyTracker` and non-hook fallback), **`Ctrl+Alt+Pause` / `Ctrl+Alt+F`** local fullscreen toggle, and a **Send `Ctrl+Alt+Del`** action button inside the Connection Quality popover.
+  - Added per-profile `KeyboardHookMode` (`On the remote computer`, `Only when using the full screen`, `On this computer`) in Profile Editor → **Local resources**, with full `.rdp` `keyboardhook:i:<0|1|2>` import/export support.
+  - Moved the hero banner entry from `[Unreleased]` into `0.18.0` and expanded [input.rs](src/input.rs) fallback key mappings (`F13–F20`, `release_all`).
 - **README Hero Banner (`assets/banner.jpg`, `README.md`)**: Added the `RustRDP` banner artwork to the top of the GitHub README.
 
 ## [0.17.0] - 2026-12-07

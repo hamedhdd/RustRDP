@@ -26,6 +26,7 @@ rust-rdp-client/
     ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
     ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner
     ├── h264_mf.rs      # Native Windows Media Foundation low-latency H.264 decoder (CLSID_CMSH264DecoderMFT) & NV12 -> RGBA32 converter
+    ├── keyboard_hook.rs # Native Win32 WH_KEYBOARD_LL hook thread, XT Set-1 scancode normalizer (Alt+Tab, Win, Ctrl+Alt+End -> Ctrl+Alt+Del), & lock-key sync
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
@@ -33,7 +34,7 @@ rust-rdp-client/
     ├── clipboard.rs    # Pure-Rust DirectCliprdrBackend (bidirectional CF_UNICODETEXT + CF_HDROP file/folder copy with FD_PROGRESSUI)
     ├── drive.rs        # Cross-platform sandboxed LocalDriveBackend implementing RdpdrBackend
     ├── connector.rs    # X.224 -> TLS (TOFU SPKI) -> GfxHandshakeStream (SUPPORT_DYN_VC_GFX_PROTOCOL) CredSSP/MCS -> CLIPRDR/RDPDR/RDPSND/DVC V2 (EGFX+Audio+ECHO+DISP)
-    ├── input.rs        # egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator
+    ├── input.rs        # Fallback egui mouse/keyboard/modifier/wheel -> IronRDP FastPathInputEvent translator & release_all helper
     ├── renderer.rs     # Zero-lag coalesced SharedFramebuffer (single-pass ColorImage upload, dirty-rect merging, direct XRGB BitBlt), PNG export
     ├── session.rs      # Buffered PDU draining loop, immediate DVC ack flush, FrameMarker batching, live codec & Perf(5s) telemetry, DeactivateAll
     ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, icon-only RDP connection bar + live codec/audio popover)
@@ -61,7 +62,7 @@ rust-rdp-client/
    - `graphics.rs` probes `wgpu` (DirectX 12 / Vulkan / WARP, restricted to DX12 inside `SM_REMOTESESSION`) before event-loop creation, and automatically falls back to `egui_software_backend` + `softbuffer` (pure-Rust CPU GDI) with a one-shot relaunch safety net if no GPU/WARP surface is available.
    - `SharedFramebuffer::take_pending_color_image` converts pending full/partial regions directly into `egui::ColorImage` in a single pass so the UI uploads at most one `set_partial` texture update per VSync.
    - Active RDP sessions render in separate deferred native OS windows (`show_viewport_deferred`) on GPU or direct-blit full-screen / embedded windows (`software_host.rs`) on CPU GDI fallback, featuring a native icon-only RDP connection bar (Pin, 4-bar Connection Quality popover with live codec & audio status, Minimize, Restore/Fullscreen, Close).
-   - Window keyboard/mouse events pass through `InputTranslator` -> `mpsc::UnboundedSender`.
+   - Window keyboard/mouse events pass through `Win32 WH_KEYBOARD_LL` (`keyboard_hook.rs` when capturing OS combos directly into `SessionCommand::Input`, releasing all held keys on focus loss) or `InputTranslator` (`input.rs` in fallback mode) -> `mpsc::UnboundedSender`.
 
 ## 3. CLI & Interface Contract
 

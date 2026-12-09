@@ -79,6 +79,11 @@ impl InputTranslator {
         self.apply_ops([op])
     }
 
+    /// Releases every key and mouse button currently held inside IronRDP's input database.
+    pub fn release_all(&mut self) -> Vec<FastPathInputEvent> {
+        self.database.release_all().into_vec()
+    }
+
     fn apply_ops(&mut self, ops: impl IntoIterator<Item = Operation>) -> Vec<FastPathInputEvent> {
         self.database.apply(ops).into_vec()
     }
@@ -147,7 +152,13 @@ fn map_egui_key_to_scancode(key: Key) -> Option<Scancode> {
         Key::M => (false, 0x32),
         Key::Comma => (false, 0x33),
         Key::Period => (false, 0x34),
-        Key::Slash => (false, 0x35),
+        Key::Slash | Key::Questionmark => (false, 0x35),
+        Key::Plus => (false, 0x0D),
+        Key::Colon => (false, 0x27),
+        Key::Pipe => (false, 0x2B),
+        Key::OpenCurlyBracket => (false, 0x1A),
+        Key::CloseCurlyBracket => (false, 0x1B),
+        Key::Exclamationmark => (false, 0x02),
         Key::Space => (false, 0x39),
         Key::F1 => (false, 0x3B),
         Key::F2 => (false, 0x3C),
@@ -161,6 +172,14 @@ fn map_egui_key_to_scancode(key: Key) -> Option<Scancode> {
         Key::F10 => (false, 0x44),
         Key::F11 => (false, 0x57),
         Key::F12 => (false, 0x58),
+        Key::F13 => (false, 0x64),
+        Key::F14 => (false, 0x65),
+        Key::F15 => (false, 0x66),
+        Key::F16 => (false, 0x67),
+        Key::F17 => (false, 0x68),
+        Key::F18 => (false, 0x69),
+        Key::F19 => (false, 0x6A),
+        Key::F20 => (false, 0x6B),
         Key::Home => (true, 0x47),
         Key::ArrowUp => (true, 0x48),
         Key::PageUp => (true, 0x49),

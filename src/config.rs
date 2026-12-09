@@ -143,6 +143,32 @@ impl AudioMode {
     }
 }
 
+/// Controls where Windows system key combinations (`Alt+Tab`, `Win`, `Ctrl+Alt+End`) are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardHookMode {
+    /// Forward all Windows key combinations to the remote computer whenever the session window is focused.
+    OnRemote,
+    /// Forward Windows key combinations to the remote computer only in full-screen mode.
+    OnlyFullScreen,
+    /// Keep Windows key combinations on this computer (still translates `Ctrl+Alt+End` to remote `Ctrl+Alt+Del`).
+    OnLocal,
+}
+
+impl KeyboardHookMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OnRemote => "On the remote computer",
+            Self::OnlyFullScreen => "Only when using the full screen",
+            Self::OnLocal => "On this computer",
+        }
+    }
+}
+
+fn default_keyboard_hook_mode() -> KeyboardHookMode {
+    KeyboardHookMode::OnRemote
+}
+
 fn default_true() -> bool {
     true
 }
@@ -207,6 +233,8 @@ pub struct LocalResourcesConfig {
     pub drive_name: String,
     pub drive_path: String,
     pub audio_mode: AudioMode,
+    #[serde(default = "default_keyboard_hook_mode")]
+    pub keyboard_mode: KeyboardHookMode,
     pub dynamic_resize: bool,
 }
 
@@ -218,6 +246,7 @@ impl Default for LocalResourcesConfig {
             drive_name: "LocalShare".to_owned(),
             drive_path: String::new(),
             audio_mode: AudioMode::PlayLocal,
+            keyboard_mode: KeyboardHookMode::OnRemote,
             dynamic_resize: true,
         }
     }

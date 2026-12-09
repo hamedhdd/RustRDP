@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::config::{parse_host_and_port, AudioMode, BandwidthPreset, ColorDepth};
+use crate::config::{parse_host_and_port, AudioMode, BandwidthPreset, ColorDepth, KeyboardHookMode};
 use crate::error::{RdpClientError, Result};
 use crate::monitors::MonitorMode;
 use crate::storage::PcProfile;
@@ -131,6 +131,13 @@ pub fn parse_rdp_text(content: &str, fallback_name: Option<&str>) -> Result<PcPr
                     _ => AudioMode::PlayLocal,
                 };
             }
+            ("keyboardhook", "i") => {
+                profile.resources.keyboard_mode = match val {
+                    "0" => KeyboardHookMode::OnLocal,
+                    "2" => KeyboardHookMode::OnlyFullScreen,
+                    _ => KeyboardHookMode::OnRemote,
+                };
+            }
             ("connection type", "i") => {
                 let preset = match val {
                     "1" => BandwidthPreset::Modem,
@@ -181,6 +188,11 @@ pub fn export_rdp_text(profile: &PcProfile) -> String {
         AudioMode::PlayRemote => 1,
         AudioMode::DoNotPlay => 2,
     };
+    let keyboard_hook = match profile.resources.keyboard_mode {
+        KeyboardHookMode::OnLocal => 0,
+        KeyboardHookMode::OnRemote => 1,
+        KeyboardHookMode::OnlyFullScreen => 2,
+    };
     let conn_type = match profile.bandwidth {
         BandwidthPreset::Modem => 1,
         BandwidthPreset::BroadbandLow => 2,
@@ -201,6 +213,7 @@ pub fn export_rdp_text(profile: &PcProfile) -> String {
             if profile.resources.clipboard { 1 } else { 0 }
         ),
         format!("audiomode:i:{audio_mode}"),
+        format!("keyboardhook:i:{keyboard_hook}"),
         format!("connection type:i:{conn_type}"),
         "authentication level:i:2".to_owned(),
         "prompt for credentials:i:1".to_owned(),
@@ -242,6 +255,7 @@ mod tests {
         pc.monitor_mode = MonitorMode::AllMonitors;
         pc.color_depth = ColorDepth::TrueColor24;
         pc.bandwidth = BandwidthPreset::Lan;
+        pc.resources.keyboard_mode = KeyboardHookMode::OnlyFullScreen;
 
         let exported = export_rdp_text(&pc);
 
@@ -264,5 +278,9 @@ mod tests {
         assert_eq!(parsed.monitor_mode, MonitorMode::AllMonitors);
         assert_eq!(parsed.color_depth, ColorDepth::TrueColor24);
         assert_eq!(parsed.bandwidth, BandwidthPreset::Lan);
+        assert_eq!(
+            parsed.resources.keyboard_mode,
+            KeyboardHookMode::OnlyFullScreen
+        );
     }
 }
