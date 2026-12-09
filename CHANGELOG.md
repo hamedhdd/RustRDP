@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.2] - 2026-12-09
+
+### Fixed
+- **UI-Thread Dynamic `WH_KEYBOARD_LL` Installation & Modifier Sync (`src/keyboard_hook.rs`, `src/session_window.rs`)**:
+  - Replaced the persistent background hook thread with dynamic `SetWindowsHookExW(WH_KEYBOARD_LL, ...)` / `UnhookWindowsHookEx(...)` directly on the active Win32 `winit` UI event-loop thread when focused/connected (matching `mstsc.exe` / `wfreerdp.exe` hook pump semantics cleanly, with multi-session ownership guard).
+  - Normalized generic virtual modifier keys (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`), synced pre-held external modifier state (`LLKHF_ALTDOWN` / `GetAsyncKeyState`) before evaluating combos (`Alt+Tab`, `Ctrl+Alt+End`, etc.), and added `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` fallback when `kb.scanCode == 0`.
+  - Added lock-free atomic hook counters (`calls`, `fwd`, `sys`, `fg_miss`, `lock_miss`, `pass`) and explicit disarm reasons (`viewport_unfocused`, `connection_info`, `other_widget`, `non_connected`, `minimize`, `disconnect`, `drop`, `fg_mismatch`) logged to `%APPDATA%\RustRDP\session.log` on transition with zero overhead inside `ll_keyboard_proc`.
+
 ## [0.18.1] - 2026-12-09
 
 ### Fixed

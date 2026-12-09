@@ -8,6 +8,10 @@ use crate::session::SessionCommand;
 
 // Windows Virtual-Key constants referenced by `HookKeyTracker` (available cross-platform for tests)
 const VK_CANCEL: u32 = 0x03;
+const VK_TAB: u32 = 0x09;
+const VK_SHIFT: u32 = 0x10;
+const VK_CONTROL: u32 = 0x11;
+const VK_MENU: u32 = 0x12;
 const VK_PAUSE: u32 = 0x13;
 const VK_CAPITAL: u32 = 0x14;
 const VK_ESCAPE: u32 = 0x1B;
@@ -28,6 +32,7 @@ const VK_V_KEY: u32 = 0x56;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
 const VK_APPS: u32 = 0x5D;
+const VK_F4: u32 = 0x73;
 const VK_NUMLOCK: u32 = 0x90;
 const VK_SCROLL: u32 = 0x91;
 const VK_LSHIFT: u32 = 0xA0;
@@ -100,15 +105,25 @@ impl HookKeyTracker {
 
     fn update_modifier(&mut self, vk_code: u32, pressed: bool) {
         match vk_code {
-            VK_LSHIFT => self.lshift = pressed,
+            VK_SHIFT | VK_LSHIFT => self.lshift = pressed,
             VK_RSHIFT => self.rshift = pressed,
-            VK_LCONTROL => self.lctrl = pressed,
+            VK_CONTROL | VK_LCONTROL => self.lctrl = pressed,
             VK_RCONTROL => self.rctrl = pressed,
-            VK_LMENU => self.lalt = pressed,
+            VK_MENU | VK_LMENU => self.lalt = pressed,
             VK_RMENU => self.ralt = pressed,
             VK_LWIN => self.lwin = pressed,
             VK_RWIN => self.rwin = pressed,
             _ => {}
+        }
+    }
+
+    /// Synchronizes untracked OS modifier state (e.g., Ctrl/Alt already held before focusing the session window).
+    pub fn sync_external_modifiers(&mut self, ctrl_down: bool, alt_down: bool) {
+        if ctrl_down && !self.ctrl_held() {
+            self.lctrl = true;
+        }
+        if alt_down && !self.alt_held() {
+            self.lalt = true;
         }
     }
 
@@ -262,15 +277,22 @@ impl HookKeyTracker {
     }
 }
 
+/// Returns `true` if the key event is part of a Windows system combination (`Win`, `Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Ctrl+Esc`, `Ctrl+Alt+End`).
+pub fn is_system_combo_key(vk_code: u32, alt_held: bool, ctrl_held: bool) -> bool {
+    matches!(vk_code, VK_LWIN | VK_RWIN)
+        || (alt_held && matches!(vk_code, VK_TAB | VK_ESCAPE | VK_SPACE | VK_F4 | VK_END))
+        || (ctrl_held && vk_code == VK_ESCAPE)
+}
+
 /// Normalizes a Win32 `KBDLLHOOKSTRUCT` `(vkCode, scanCode, LLKHF_EXTENDED)` tuple into the exact
 /// XT Set-1 `(extended, scancode)` expected by `[MS-RDPBCGR]` FastPath keyboard events.
 pub fn normalize_win_scancode(vk_code: u32, scan_code: u32, extended: bool) -> Option<(bool, u8)> {
     match vk_code {
-        VK_LSHIFT => Some((false, 0x2A)),
+        VK_SHIFT | VK_LSHIFT => Some((false, 0x2A)),
         VK_RSHIFT => Some((false, 0x36)), // Win32 may set LLKHF_EXTENDED on RShift; XT Set-1 does not
-        VK_LCONTROL => Some((false, 0x1D)),
+        VK_CONTROL | VK_LCONTROL => Some((false, 0x1D)),
         VK_RCONTROL => Some((true, 0x1D)),
-        VK_LMENU => Some((false, 0x38)),
+        VK_MENU | VK_LMENU => Some((false, 0x38)),
         VK_RMENU => Some((true, 0x38)), // AltGr
         VK_LWIN => Some((true, 0x5B)),
         VK_RWIN => Some((true, 0x5C)),
@@ -335,12 +357,13 @@ mod win_hook {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+        GetAsyncKeyState, GetKeyState, MapVirtualKeyW, MAPVK_VK_TO_VSC_EX, VK_CAPITAL,
+        VK_NUMLOCK, VK_SCROLL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
-        GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, HHOOK, KBDLLHOOKSTRUCT,
-        LLKHF_EXTENDED, LLKHF_UP, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        CallNextHookEx, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+        SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+        LLKHF_EXTENDED, LLKHF_UP, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
     };
 
@@ -358,20 +381,30 @@ mod win_hook {
     }
 
     struct HookSharedState {
+        hook_handle: isize,
+        hook_thread: Option<std::thread::ThreadId>,
         target: Option<CaptureTarget>,
         tracker: HookKeyTracker,
         last_synced_session: Option<u64>,
     }
 
+    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
     static ACTIVE_SESSION_ID: AtomicU64 = AtomicU64::new(0);
     static ACTIVE_CAPTURE_OS: AtomicBool = AtomicBool::new(false);
+    static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_FORWARDED: AtomicU64 = AtomicU64::new(0);
+    static HOOK_SYS_COMBOS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_FG_MISMATCH: AtomicU64 = AtomicU64::new(0);
+    static HOOK_LOCK_MISS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_PASSTHROUGH: AtomicU64 = AtomicU64::new(0);
     static SHARED_STATE: OnceLock<Mutex<HookSharedState>> = OnceLock::new();
-    static HOOK_THREAD_INIT: OnceLock<bool> = OnceLock::new();
 
     fn shared_state() -> &'static Mutex<HookSharedState> {
         SHARED_STATE.get_or_init(|| {
             Mutex::new(HookSharedState {
+                hook_handle: 0,
+                hook_thread: None,
                 target: None,
                 tracker: HookKeyTracker::new(),
                 last_synced_session: None,
@@ -379,36 +412,61 @@ mod win_hook {
         })
     }
 
-    fn ensure_hook_thread() -> bool {
-        *HOOK_THREAD_INIT.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
-            let spawn_res = std::thread::Builder::new()
-                .name("rdp-kbd-hook".to_owned())
-                .spawn(move || {
-                    // SAFETY: Low-level keyboard hook callback stays non-blocking and drains a
-                    // standard Win32 message loop for this dedicated thread until process exit.
-                    unsafe {
-                        let hmod = GetModuleHandleW(std::ptr::null());
-                        let hook: HHOOK =
-                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
-                        let ok = !hook.is_null();
-                        session_log(&format!("Keyboard hook WH_KEYBOARD_LL installed={ok}"));
-                        let _ = tx.send(ok);
-                        if !ok {
-                            return;
-                        }
-                        let mut msg: MSG = std::mem::zeroed();
-                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                            TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
-                    }
-                });
-            if spawn_res.is_err() {
-                return false;
+    fn reset_counters() {
+        HOOK_CALLS.swap(0, Ordering::Relaxed);
+        HOOK_FORWARDED.swap(0, Ordering::Relaxed);
+        HOOK_SYS_COMBOS.swap(0, Ordering::Relaxed);
+        HOOK_FG_MISMATCH.swap(0, Ordering::Relaxed);
+        HOOK_LOCK_MISS.swap(0, Ordering::Relaxed);
+        HOOK_PASSTHROUGH.swap(0, Ordering::Relaxed);
+    }
+
+    fn install_hook_on_current_thread(guard: &mut HookSharedState) -> bool {
+        if guard.hook_handle != 0 {
+            if guard.hook_thread == Some(std::thread::current().id()) {
+                return true;
             }
-            rx.recv().unwrap_or(false)
-        })
+            // SAFETY: Unhook handle installed on an earlier thread before reinstalling on the UI thread.
+            unsafe {
+                UnhookWindowsHookEx(guard.hook_handle as HHOOK);
+            }
+            guard.hook_handle = 0;
+            guard.hook_thread = None;
+            HOOK_INSTALLED.store(false, Ordering::Release);
+        }
+
+        // SAFETY: Installs `WH_KEYBOARD_LL` on the active UI event-loop thread (`winit`),
+        // matching `mstsc.exe` / `wfreerdp.exe` hook pump semantics cleanly.
+        let hook = unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let mut h: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
+            if h.is_null() {
+                h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
+            }
+            h
+        };
+        if !hook.is_null() {
+            guard.hook_handle = hook as isize;
+            guard.hook_thread = Some(std::thread::current().id());
+            HOOK_INSTALLED.store(true, Ordering::Release);
+            true
+        } else {
+            HOOK_INSTALLED.store(false, Ordering::Release);
+            session_log("Keyboard hook WH_KEYBOARD_LL install failed");
+            false
+        }
+    }
+
+    fn uninstall_hook_on_current_thread(guard: &mut HookSharedState) {
+        if guard.hook_handle != 0 && guard.hook_thread == Some(std::thread::current().id()) {
+            // SAFETY: Uninstalls the `WH_KEYBOARD_LL` hook handle on the UI thread when disarmed.
+            unsafe {
+                UnhookWindowsHookEx(guard.hook_handle as HHOOK);
+            }
+            guard.hook_handle = 0;
+            guard.hook_thread = None;
+            HOOK_INSTALLED.store(false, Ordering::Release);
+        }
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -421,10 +479,12 @@ mod win_hook {
             // SAFETY: Delegate untouched events down the Win32 low-level hook chain.
             return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
         }
+        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
 
-        // SAFETY: `GetForegroundWindow` is safe to call from a low-level hook thread.
+        // SAFETY: `GetForegroundWindow` is safe and non-blocking from `WH_KEYBOARD_LL`.
         let fg = unsafe { GetForegroundWindow() } as isize;
         if fg != active_hwnd {
+            HOOK_FG_MISMATCH.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut guard) = shared_state().try_lock() {
                 if guard.tracker.has_held_keys() {
                     let released = guard.tracker.release_all();
@@ -451,17 +511,39 @@ mod win_hook {
 
         // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` while `WH_KEYBOARD_LL` invokes us.
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let mut scan_code = kb.scanCode;
+        let mut extended = (kb.flags & LLKHF_EXTENDED) != 0;
+        if scan_code == 0 {
+            // SAFETY: `MapVirtualKeyW` fills scan codes for synthetic/zero-scan LL hook events.
+            let mapped = unsafe { MapVirtualKeyW(kb.vkCode, MAPVK_VK_TO_VSC_EX) };
+            if (mapped & 0xFF) != 0 {
+                scan_code = mapped & 0xFF;
+                let prefix = (mapped >> 8) & 0xFF;
+                if prefix == 0xE0 || prefix == 0xE1 {
+                    extended = true;
+                }
+            }
+        }
         let raw_ev = RawKeyEvent {
             vk_code: kb.vkCode,
-            scan_code: kb.scanCode,
-            extended: (kb.flags & LLKHF_EXTENDED) != 0,
+            scan_code,
+            extended,
             pressed: (kb.flags & LLKHF_UP) == 0,
         };
 
         let Ok(mut guard) = shared_state().try_lock() else {
+            HOOK_LOCK_MISS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: Never block the Win32 LL hook timeout if state mutex is momentarily contended.
             return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
         };
+
+        // SAFETY: `GetAsyncKeyState` is non-blocking and reflects live physical modifier state.
+        let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0
+            || unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+        let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
+        if raw_ev.pressed {
+            guard.tracker.sync_external_modifiers(ctrl_down, alt_down);
+        }
 
         let Some((cmd_tx, capture_os_combos, fs_flag, wake_ui)) = guard.target.as_ref().and_then(|t| {
             (t.hwnd == fg).then(|| {
@@ -473,15 +555,26 @@ mod win_hook {
                 )
             })
         }) else {
+            HOOK_FG_MISMATCH.fetch_add(1, Ordering::Relaxed);
             // SAFETY: Target HWND no longer matches foreground window.
             return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
         };
+
+        let is_sys = is_system_combo_key(
+            raw_ev.vk_code,
+            alt_down || guard.tracker.alt_held(),
+            ctrl_down || guard.tracker.ctrl_held(),
+        );
 
         match guard.tracker.process(raw_ev, capture_os_combos) {
             HookDecision::Forward {
                 events,
                 sync_clipboard,
             } => {
+                HOOK_FORWARDED.fetch_add(1, Ordering::Relaxed);
+                if is_sys {
+                    HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
+                }
                 if sync_clipboard {
                     let _ = cmd_tx.send(SessionCommand::SyncClipboardNow);
                 }
@@ -491,6 +584,7 @@ mod win_hook {
                 1
             }
             HookDecision::ToggleFullscreen => {
+                HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
                 let released = guard.tracker.release_all();
                 if !released.is_empty() {
                     let _ = cmd_tx.send(SessionCommand::Input(released));
@@ -500,6 +594,7 @@ mod win_hook {
                 1
             }
             HookDecision::PassThrough => {
+                HOOK_PASSTHROUGH.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: Pass local-mode shortcuts down to Windows normally.
                 unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) }
             }
@@ -553,15 +648,13 @@ mod win_hook {
         fullscreen_toggle_flag: &Arc<AtomicBool>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        if !ensure_hook_thread() {
-            return false;
-        }
         let Some(hwnd) = foreground_hwnd_matching(expected_title) else {
-            clear_capture_target(session_id);
+            clear_capture_target(session_id, "fg_mismatch");
             return false;
         };
 
-        if ACTIVE_HWND.load(Ordering::Acquire) == hwnd
+        if HOOK_INSTALLED.load(Ordering::Acquire)
+            && ACTIVE_HWND.load(Ordering::Acquire) == hwnd
             && ACTIVE_SESSION_ID.load(Ordering::Acquire) == session_id
             && ACTIVE_CAPTURE_OS.load(Ordering::Acquire) == capture_os_combos
         {
@@ -569,6 +662,11 @@ mod win_hook {
         }
 
         if let Ok(mut guard) = shared_state().lock() {
+            if !install_hook_on_current_thread(&mut guard) {
+                return false;
+            }
+
+            let was_disarmed = guard.target.is_none();
             let prev_session = guard.target.as_ref().map(|t| t.session_id);
             let same_armed = guard.target.as_ref().is_some_and(|t| {
                 t.session_id == session_id
@@ -589,6 +687,10 @@ mod win_hook {
                 let _ = cmd_tx.send(SessionCommand::Input(vec![read_lock_key_sync_event()]));
             }
 
+            if was_disarmed {
+                reset_counters();
+            }
+
             guard.target = Some(CaptureTarget {
                 session_id,
                 hwnd,
@@ -602,7 +704,7 @@ mod win_hook {
             ACTIVE_HWND.store(hwnd, Ordering::Release);
             if !same_armed {
                 session_log(&format!(
-                    "Keyboard hook armed: session={session_id} capture_os={capture_os_combos}"
+                    "Keyboard hook armed (ui-thread): session={session_id} hwnd=0x{hwnd:x} capture_os={capture_os_combos}"
                 ));
             }
             capture_os_combos
@@ -611,28 +713,45 @@ mod win_hook {
         }
     }
 
-    pub fn clear_capture_target(session_id: u64) {
+    pub fn clear_capture_target(session_id: u64, reason: &str) {
         if ACTIVE_SESSION_ID.load(Ordering::Acquire) != session_id
             && ACTIVE_HWND.load(Ordering::Acquire) == 0
+            && !HOOK_INSTALLED.load(Ordering::Acquire)
         {
             return;
         }
         if let Ok(mut guard) = shared_state().lock() {
-            let matches = guard.target.as_ref().is_some_and(|t| t.session_id == session_id);
-            if matches {
-                ACTIVE_HWND.store(0, Ordering::Release);
-                ACTIVE_SESSION_ID.store(0, Ordering::Release);
-                ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
-                if guard.tracker.has_held_keys() {
-                    let released = guard.tracker.release_all();
-                    if let Some(ref target) = guard.target {
-                        if !released.is_empty() {
-                            let _ = target.cmd_tx.send(SessionCommand::Input(released));
-                        }
+            let owned_or_none = guard
+                .target
+                .as_ref()
+                .is_none_or(|t| t.session_id == session_id);
+            if !owned_or_none {
+                return;
+            }
+            let was_armed = guard.target.is_some() || guard.hook_handle != 0;
+            ACTIVE_HWND.store(0, Ordering::Release);
+            ACTIVE_SESSION_ID.store(0, Ordering::Release);
+            ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
+            if guard.tracker.has_held_keys() {
+                let released = guard.tracker.release_all();
+                if let Some(ref target) = guard.target {
+                    if !released.is_empty() {
+                        let _ = target.cmd_tx.send(SessionCommand::Input(released));
                     }
                 }
-                guard.target = None;
-                session_log(&format!("Keyboard hook disarmed: session={session_id}"));
+            }
+            guard.target = None;
+            uninstall_hook_on_current_thread(&mut guard);
+            if was_armed {
+                let calls = HOOK_CALLS.swap(0, Ordering::Relaxed);
+                let fwd = HOOK_FORWARDED.swap(0, Ordering::Relaxed);
+                let sys = HOOK_SYS_COMBOS.swap(0, Ordering::Relaxed);
+                let fg_miss = HOOK_FG_MISMATCH.swap(0, Ordering::Relaxed);
+                let lock_miss = HOOK_LOCK_MISS.swap(0, Ordering::Relaxed);
+                let pass = HOOK_PASSTHROUGH.swap(0, Ordering::Relaxed);
+                session_log(&format!(
+                    "Keyboard hook disarmed: session={session_id} reason={reason} calls={calls} fwd={fwd} sys={sys} fg_miss={fg_miss} lock_miss={lock_miss} pass={pass}"
+                ));
             }
         }
     }
@@ -653,7 +772,7 @@ mod win_hook {
         false
     }
 
-    pub fn clear_capture_target(_session_id: u64) {}
+    pub fn clear_capture_target(_session_id: u64, _reason: &str) {}
 }
 
 pub use win_hook::{clear_capture_target, sync_capture_target};
@@ -954,5 +1073,62 @@ mod tests {
                 sync_clipboard: false,
             }
         );
+    }
+
+    #[test]
+    fn syncs_external_modifiers_for_generic_and_preheld_combos() {
+        // Generic VK_MENU / VK_CONTROL / VK_SHIFT normalize to XT scancodes
+        assert_eq!(normalize_win_scancode(VK_MENU, 0, false), Some((false, 0x38)));
+        assert_eq!(normalize_win_scancode(VK_CONTROL, 0, false), Some((false, 0x1D)));
+        assert_eq!(normalize_win_scancode(VK_SHIFT, 0, false), Some((false, 0x2A)));
+
+        // Alt already held before focus -> Tab is still detected as system combo & forwarded
+        let mut tracker = HookKeyTracker::new();
+        tracker.sync_external_modifiers(false, true);
+        assert!(is_system_combo_key(VK_TAB, tracker.alt_held(), tracker.ctrl_held()));
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_TAB,
+                    scan_code: 0x0F,
+                    extended: false,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x0F)],
+                sync_clipboard: false,
+            }
+        );
+
+        // Ctrl+Alt already held before focus -> End synthesizes LCtrl+LAlt+Del (SAS)
+        let mut tracker = HookKeyTracker::new();
+        tracker.sync_external_modifiers(true, true);
+        match tracker.process(
+            RawKeyEvent {
+                vk_code: VK_END,
+                scan_code: 0x4F,
+                extended: true,
+                pressed: true,
+            },
+            false,
+        ) {
+            HookDecision::Forward { events, .. } => {
+                assert!(events.contains(&FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::empty(),
+                    0x1D
+                )));
+                assert!(events.contains(&FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::empty(),
+                    0x38
+                )));
+                assert!(events.contains(&FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::EXTENDED,
+                    0x53
+                )));
+            }
+            other => panic!("expected Forward SAS for pre-held Ctrl+Alt+End, got {other:?}"),
+        }
     }
 }

@@ -254,12 +254,12 @@ impl ActiveSessionWindow {
     }
 
     pub fn request_disconnect(&self) {
-        keyboard_hook::clear_capture_target(self.session_seq);
+        keyboard_hook::clear_capture_target(self.session_seq, "disconnect");
         let _ = self.cmd_tx.send(SessionCommand::Disconnect);
     }
 
-    fn release_all_keyboard_input(&mut self) {
-        keyboard_hook::clear_capture_target(self.session_seq);
+    fn release_all_keyboard_input(&mut self, reason: &str) {
+        keyboard_hook::clear_capture_target(self.session_seq, reason);
         self.hook_capturing_all = false;
         self.prev_modifiers = egui::Modifiers::NONE;
         let released = self.translator.release_all();
@@ -277,8 +277,16 @@ impl ActiveSessionWindow {
                     .is_some_and(|id| self.canvas_id.is_none_or(|cid| id != cid))
             });
 
-        if !window_focused || self.show_connection_info || other_widget_focused {
-            self.release_all_keyboard_input();
+        if !window_focused {
+            self.release_all_keyboard_input("viewport_unfocused");
+            return;
+        }
+        if self.show_connection_info {
+            self.release_all_keyboard_input("connection_info");
+            return;
+        }
+        if other_widget_focused {
+            self.release_all_keyboard_input("other_widget");
             return;
         }
 
@@ -439,7 +447,7 @@ impl ActiveSessionWindow {
         self.process_pending_fullscreen(ctx);
 
         if !matches!(self.status, SessionWindowStatus::Connected) {
-            self.release_all_keyboard_input();
+            self.release_all_keyboard_input("non_connected");
         }
 
         let mut outcome = SessionViewportOutcome::KeepOpen;
@@ -523,7 +531,7 @@ impl ActiveSessionWindow {
             }
 
             if !matches!(self.status, SessionWindowStatus::Connected) {
-                self.release_all_keyboard_input();
+                self.release_all_keyboard_input("non_connected");
             }
 
             match self.status.clone() {
@@ -1209,7 +1217,7 @@ impl ActiveSessionWindow {
     /// (used automatically by the pure-Rust CPU GDI software fallback in GPU-less RDP sessions).
     fn render_embedded_session(&mut self, ctx: &egui::Context, outcome: &mut SessionViewportOutcome) {
         if !matches!(self.status, SessionWindowStatus::Connected) {
-            self.release_all_keyboard_input();
+            self.release_all_keyboard_input("non_connected");
         }
         match self.status.clone() {
             SessionWindowStatus::Connecting => {
@@ -1387,7 +1395,7 @@ impl ActiveSessionWindow {
 
                 if should_minimize {
                     self.show_connection_info = false;
-                    self.release_all_keyboard_input();
+                    self.release_all_keyboard_input("minimize");
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
                 if toggle_fullscreen {
@@ -1840,7 +1848,7 @@ impl ActiveSessionWindow {
 
         if should_minimize {
             self.show_connection_info = false;
-            self.release_all_keyboard_input();
+            self.release_all_keyboard_input("minimize");
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
         if toggle_fullscreen {
@@ -2453,6 +2461,6 @@ fn info_kv_row(ui: &mut egui::Ui, label: &str, value: &str, monospace: bool) {
 
 impl Drop for ActiveSessionWindow {
     fn drop(&mut self) {
-        keyboard_hook::clear_capture_target(self.session_seq);
+        keyboard_hook::clear_capture_target(self.session_seq, "drop");
     }
 }
