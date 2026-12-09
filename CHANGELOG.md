@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.4] - 2026-12-09
+
+### Fixed
+- **Zero-Interference Local Typing & Dedicated `WH_KEYBOARD_LL` Arm/Disarm Thread (`src/keyboard_hook.rs`, `Cargo.toml`)**:
+  - **Never swallow unmatched key-ups**: Updated `HookKeyTracker::process()` so releasing any key whose press was not swallowed by the remote hook (`!ev.pressed && !pressed_scancodes.contains(...)`, e.g. releasing `Alt` after `Alt+Tab`ing into `RustRDP`) returns `HookDecision::PassThrough` via `CallNextHookEx`, eliminating stuck local modifiers (`Alt`, `Ctrl`, `Shift`, `Win`).
+  - **Isolated dedicated `WH_KEYBOARD_LL` thread (`rdp-kbd-hook`)**: Moved `SetWindowsHookExW` / `UnhookWindowsHookEx` off the GPU/`winit` UI thread onto a dedicated message-loop thread driven asynchronously via `WM_HOOK_ARM` / `WM_HOOK_DISARM`. Frame decode or DX12 spikes no longer stall system-wide typing, and the global hook is completely unhooked (`UnhookWindowsHookEx`) the instant `RustRDP` loses foreground focus or disconnects.
+  - **Removed Raw Input & `GWLP_WNDPROC` overrides**: Removed `RegisterRawInputDevices(RIDEV_NOHOTKEYS / RIDEV_REMOVE)` and `SetWindowLongPtrW(GWLP_WNDPROC)` subclassing so `winit` retains clean native Raw Input handling, reset `HOOK_PROVEN_LIVE` per armed span so local fallback works seamlessly without dropped keys if AV/HIPS blocks hooks, and updated Connection Quality `Keyboard` labels (`Low-level hook (active)`, `Low-level hook (ready)`, `Window fallback`).
+
 ## [0.18.3] - 2026-12-09
 
 ### Added
