@@ -80,6 +80,10 @@ pub struct HookKeyTracker {
     ctrl_alt_end_mapped: bool,
     synthetic_ctrl_for_sas: bool,
     synthetic_alt_for_sas: bool,
+    alt_pgup_mapped: bool,
+    alt_pgdn_mapped: bool,
+    synthetic_shift_for_alt_pgdn: bool,
+    synthetic_alt_for_alt_switch: bool,
     pressed_scancodes: HashSet<(bool, u8)>,
 }
 
@@ -214,6 +218,90 @@ impl HookKeyTracker {
             return HookDecision::PassThrough;
         }
 
+        // Standard Microsoft RDP remote window-switching chords:
+        //   Alt+PageUp   -> Remote Alt+Tab
+        //   Alt+PageDown -> Remote Alt+Shift+Tab
+        // Never intercepted by local Windows, so window switching works even when AV blocks WH_KEYBOARD_LL.
+        if ev.vk_code == VK_PRIOR
+            && ev.pressed
+            && self.alt_held()
+            && !self.ctrl_held()
+            && !self.win_held()
+        {
+            let mut events = Vec::with_capacity(2);
+            if !self.pressed_scancodes.contains(&(false, 0x38))
+                && !self.pressed_scancodes.contains(&(true, 0x38))
+            {
+                self.synthetic_alt_for_alt_switch = true;
+                self.emit_scancode(false, 0x38, true, &mut events);
+            }
+            self.alt_pgup_mapped = true;
+            self.emit_scancode(false, 0x0F, true, &mut events);
+            return HookDecision::Forward {
+                events,
+                sync_clipboard: false,
+            };
+        }
+
+        if ev.vk_code == VK_PRIOR && !ev.pressed && self.alt_pgup_mapped {
+            self.alt_pgup_mapped = false;
+            let mut events = Vec::with_capacity(2);
+            self.emit_scancode(false, 0x0F, false, &mut events);
+            if self.synthetic_alt_for_alt_switch {
+                self.synthetic_alt_for_alt_switch = false;
+                self.emit_scancode(false, 0x38, false, &mut events);
+            }
+            return HookDecision::Forward {
+                events,
+                sync_clipboard: false,
+            };
+        }
+
+        if ev.vk_code == VK_NEXT
+            && ev.pressed
+            && self.alt_held()
+            && !self.ctrl_held()
+            && !self.win_held()
+        {
+            let mut events = Vec::with_capacity(3);
+            if !self.pressed_scancodes.contains(&(false, 0x38))
+                && !self.pressed_scancodes.contains(&(true, 0x38))
+            {
+                self.synthetic_alt_for_alt_switch = true;
+                self.emit_scancode(false, 0x38, true, &mut events);
+            }
+            if !self.pressed_scancodes.contains(&(false, 0x2A))
+                && !self.pressed_scancodes.contains(&(false, 0x36))
+            {
+                self.synthetic_shift_for_alt_pgdn = true;
+                self.emit_scancode(false, 0x2A, true, &mut events);
+            }
+            self.alt_pgdn_mapped = true;
+            self.emit_scancode(false, 0x0F, true, &mut events);
+            return HookDecision::Forward {
+                events,
+                sync_clipboard: false,
+            };
+        }
+
+        if ev.vk_code == VK_NEXT && !ev.pressed && self.alt_pgdn_mapped {
+            self.alt_pgdn_mapped = false;
+            let mut events = Vec::with_capacity(3);
+            self.emit_scancode(false, 0x0F, false, &mut events);
+            if self.synthetic_shift_for_alt_pgdn {
+                self.synthetic_shift_for_alt_pgdn = false;
+                self.emit_scancode(false, 0x2A, false, &mut events);
+            }
+            if self.synthetic_alt_for_alt_switch {
+                self.synthetic_alt_for_alt_switch = false;
+                self.emit_scancode(false, 0x38, false, &mut events);
+            }
+            return HookDecision::Forward {
+                events,
+                sync_clipboard: false,
+            };
+        }
+
         // Special RDP encoding for Pause/Break (`E1 1D 45` represented via EXTENDED1 on 0x1D)
         if ev.vk_code == VK_PAUSE {
             if ev.pressed {
@@ -284,14 +372,68 @@ impl HookKeyTracker {
         self.ctrl_alt_end_mapped = false;
         self.synthetic_ctrl_for_sas = false;
         self.synthetic_alt_for_sas = false;
+        self.alt_pgup_mapped = false;
+        self.alt_pgdn_mapped = false;
+        self.synthetic_shift_for_alt_pgdn = false;
+        self.synthetic_alt_for_alt_switch = false;
         events
     }
 }
 
-/// Returns `true` if the key event is part of a Windows system combination (`Win`, `Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Ctrl+Esc`, `Ctrl+Alt+End`).
+/// Converts a Win32 Raw Input `RAWKEYBOARD` payload into a normalized `RawKeyEvent`.
+/// Returns `None` for Win32 fake prefix events (`VKey == 0xFF`).
+pub fn raw_keyboard_to_event(vkey: u16, make_code: u16, flags: u16) -> Option<RawKeyEvent> {
+    if vkey == 0xFF {
+        return None;
+    }
+    let pressed = (flags & 0x01) == 0; // RI_KEY_BREAK == 0x01
+    let mut e0 = (flags & 0x02) != 0; // RI_KEY_E0 == 0x02
+    let e1 = (flags & 0x04) != 0; // RI_KEY_E1 == 0x04
+
+    let vk_code = match u32::from(vkey) {
+        VK_SHIFT => {
+            e0 = false;
+            if make_code == 0x36 {
+                VK_RSHIFT
+            } else {
+                VK_LSHIFT
+            }
+        }
+        VK_CONTROL => {
+            if e1 {
+                VK_PAUSE
+            } else if e0 {
+                VK_RCONTROL
+            } else {
+                VK_LCONTROL
+            }
+        }
+        VK_MENU => {
+            if e0 {
+                VK_RMENU
+            } else {
+                VK_LMENU
+            }
+        }
+        other => other,
+    };
+
+    Some(RawKeyEvent {
+        vk_code,
+        scan_code: u32::from(make_code & 0xFF),
+        extended: e0,
+        pressed,
+    })
+}
+
+/// Returns `true` if the key event is part of a Windows system combination (`Win`, `Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Alt+PageUp/Down`, `Ctrl+Esc`, `Ctrl+Alt+End`).
 pub fn is_system_combo_key(vk_code: u32, alt_held: bool, ctrl_held: bool) -> bool {
     matches!(vk_code, VK_LWIN | VK_RWIN)
-        || (alt_held && matches!(vk_code, VK_TAB | VK_ESCAPE | VK_SPACE | VK_F4 | VK_END))
+        || (alt_held
+            && matches!(
+                vk_code,
+                VK_TAB | VK_ESCAPE | VK_SPACE | VK_F4 | VK_END | VK_PRIOR | VK_NEXT
+            ))
         || (ctrl_held && vk_code == VK_ESCAPE)
 }
 
@@ -372,12 +514,17 @@ mod win_hook {
         GetAsyncKeyState, GetKeyState, MapVirtualKeyW, MAPVK_VK_TO_VSC_EX, VK_CAPITAL,
         VK_NUMLOCK, VK_SCROLL,
     };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTHEADER, RIDEV_NOHOTKEYS, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
-        GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-        LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN,
-        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, CallWindowProcW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
+        GetMessageW, GetWindowTextW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+        SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, GWLP_WNDPROC,
+        HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE,
+        SC_KEYMENU, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN,
+        WM_KEYUP, WM_NCDESTROY, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
     };
 
     use crate::telemetry::session_log;
@@ -406,16 +553,36 @@ mod win_hook {
     static HOOK_THREAD_ID: OnceLock<Option<u32>> = OnceLock::new();
     static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static HOOK_PROVEN_LIVE: AtomicBool = AtomicBool::new(false);
+    static RAW_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static RAW_PROVEN_LIVE: AtomicBool = AtomicBool::new(false);
     static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
     static ACTIVE_SESSION_ID: AtomicU64 = AtomicU64::new(0);
     static ACTIVE_CAPTURE_OS: AtomicBool = AtomicBool::new(false);
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+    static RAW_CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST_LL_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+    static CLOCK_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     static HOOK_FORWARDED: AtomicU64 = AtomicU64::new(0);
     static HOOK_SYS_COMBOS: AtomicU64 = AtomicU64::new(0);
     static HOOK_FG_MISMATCH: AtomicU64 = AtomicU64::new(0);
     static HOOK_LOCK_MISS: AtomicU64 = AtomicU64::new(0);
     static HOOK_PASSTHROUGH: AtomicU64 = AtomicU64::new(0);
     static SHARED_STATE: OnceLock<Mutex<HookSharedState>> = OnceLock::new();
+
+    fn monotonic_ms() -> u64 {
+        let elapsed = CLOCK_ORIGIN
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        elapsed.saturating_add(1)
+    }
+
+    fn ll_recently_active() -> bool {
+        let last = LAST_LL_EVENT_MS.load(Ordering::Acquire);
+        last != 0 && monotonic_ms().saturating_sub(last) < 150
+    }
 
     fn shared_state() -> &'static Mutex<HookSharedState> {
         SHARED_STATE.get_or_init(|| {
@@ -429,11 +596,317 @@ mod win_hook {
 
     fn reset_counters() {
         HOOK_CALLS.swap(0, Ordering::Relaxed);
+        RAW_CALLS.swap(0, Ordering::Relaxed);
+        LAST_LL_EVENT_MS.store(0, Ordering::Release);
         HOOK_FORWARDED.swap(0, Ordering::Relaxed);
         HOOK_SYS_COMBOS.swap(0, Ordering::Relaxed);
         HOOK_FG_MISMATCH.swap(0, Ordering::Relaxed);
         HOOK_LOCK_MISS.swap(0, Ordering::Relaxed);
         HOOK_PASSTHROUGH.swap(0, Ordering::Relaxed);
+    }
+
+    fn resolve_zero_scan_and_dispatch(
+        fg_hwnd: isize,
+        mut raw_ev: RawKeyEvent,
+        alt_down: bool,
+        ctrl_down: bool,
+    ) -> bool {
+        if raw_ev.scan_code == 0 {
+            // SAFETY: `MapVirtualKeyW` translates virtual-key codes into XT Set-1 scan codes cleanly.
+            let mapped = unsafe { MapVirtualKeyW(raw_ev.vk_code, MAPVK_VK_TO_VSC_EX) };
+            if (mapped & 0xFF) != 0 {
+                raw_ev.scan_code = mapped & 0xFF;
+                let prefix = (mapped >> 8) & 0xFF;
+                if prefix == 0xE0 || prefix == 0xE1 {
+                    raw_ev.extended = true;
+                }
+            }
+        }
+
+        let Ok(mut guard) = shared_state().try_lock() else {
+            HOOK_LOCK_MISS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        if raw_ev.pressed {
+            guard.tracker.sync_external_modifiers(ctrl_down, alt_down);
+        }
+
+        let Some((cmd_tx, capture_os_combos, fs_flag, wake_ui)) =
+            guard.target.as_ref().and_then(|t| {
+                (t.hwnd == fg_hwnd).then(|| {
+                    (
+                        t.cmd_tx.clone(),
+                        t.capture_os_combos,
+                        Arc::clone(&t.fullscreen_toggle_flag),
+                        Arc::clone(&t.wake_ui),
+                    )
+                })
+            })
+        else {
+            HOOK_FG_MISMATCH.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        let is_sys = is_system_combo_key(
+            raw_ev.vk_code,
+            alt_down || guard.tracker.alt_held(),
+            ctrl_down || guard.tracker.ctrl_held(),
+        );
+
+        match guard.tracker.process(raw_ev, capture_os_combos) {
+            HookDecision::Forward {
+                events,
+                sync_clipboard,
+            } => {
+                HOOK_FORWARDED.fetch_add(1, Ordering::Relaxed);
+                if is_sys {
+                    HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
+                }
+                if sync_clipboard {
+                    let _ = cmd_tx.send(SessionCommand::SyncClipboardNow);
+                }
+                if !events.is_empty() {
+                    let _ = cmd_tx.send(SessionCommand::Input(events));
+                }
+                true
+            }
+            HookDecision::ToggleFullscreen => {
+                HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
+                let released = guard.tracker.release_all();
+                if !released.is_empty() {
+                    let _ = cmd_tx.send(SessionCommand::Input(released));
+                }
+                fs_flag.store(true, Ordering::Release);
+                wake_ui();
+                true
+            }
+            HookDecision::PassThrough => {
+                HOOK_PASSTHROUGH.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn install_raw_input_and_subclass(hwnd: isize) {
+        let prev_sub = SUBCLASSED_HWND.load(Ordering::Acquire);
+        if prev_sub != 0 && prev_sub != hwnd {
+            let old_proc = PREV_WNDPROC.swap(0, Ordering::AcqRel);
+            SUBCLASSED_HWND.store(0, Ordering::Release);
+            if old_proc != 0 {
+                // SAFETY: Restore previous WndProc on previously subclassed window outside any lock.
+                unsafe {
+                    SetWindowLongPtrW(prev_sub as HWND, GWLP_WNDPROC, old_proc);
+                }
+            }
+        }
+
+        if SUBCLASSED_HWND.load(Ordering::Acquire) != hwnd {
+            let our_proc = session_wnd_proc as usize as isize;
+            // SAFETY: Subclasses the focused session HWND on its owning UI thread cleanly.
+            let old = unsafe { SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, our_proc) };
+            if old != 0 && old != our_proc {
+                PREV_WNDPROC.store(old, Ordering::Release);
+                SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+            }
+        }
+
+        // Register foreground-only keyboard Raw Input with RIDEV_NOHOTKEYS (never RIDEV_INPUTSINK).
+        let dev = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_NOHOTKEYS,
+            hwndTarget: hwnd as HWND,
+        };
+        // SAFETY: Registers foreground keyboard Raw Input for the active session window outside any lock.
+        let ok = unsafe {
+            RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0
+        };
+        RAW_INPUT_ACTIVE.store(ok, Ordering::Release);
+    }
+
+    fn remove_raw_input_only() {
+        if RAW_INPUT_ACTIVE.swap(false, Ordering::AcqRel) {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: std::ptr::null_mut(),
+            };
+            // SAFETY: Removes per-process keyboard Raw Input sink outside any lock.
+            unsafe {
+                RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            }
+        }
+        RAW_PROVEN_LIVE.store(false, Ordering::Release);
+    }
+
+    fn uninstall_raw_input_and_subclass() {
+        remove_raw_input_only();
+        let sub_hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel);
+        let old_proc = PREV_WNDPROC.swap(0, Ordering::AcqRel);
+        if sub_hwnd != 0 && old_proc != 0 {
+            // SAFETY: Restores original `winit` WndProc cleanly outside any lock.
+            unsafe {
+                SetWindowLongPtrW(sub_hwnd as HWND, GWLP_WNDPROC, old_proc);
+            }
+        }
+    }
+
+    unsafe extern "system" fn session_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let prev_ptr = PREV_WNDPROC.load(Ordering::Acquire);
+
+        if msg == WM_NCDESTROY {
+            SUBCLASSED_HWND.store(0, Ordering::Release);
+            PREV_WNDPROC.store(0, Ordering::Release);
+            RAW_INPUT_ACTIVE.store(false, Ordering::Release);
+            RAW_PROVEN_LIVE.store(false, Ordering::Release);
+            if prev_ptr != 0 {
+                // SAFETY: Restore previous WndProc cleanly on window teardown before chaining.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_ptr);
+                    let prev_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev_ptr);
+                    return CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam);
+                }
+            }
+            // SAFETY: Fallback to default window procedure when previous proc is absent.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        if msg == WM_ACTIVATE && (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+            if ACTIVE_HWND.load(Ordering::Acquire) == hwnd as isize {
+                ACTIVE_HWND.store(0, Ordering::Release);
+                let sid = ACTIVE_SESSION_ID.swap(0, Ordering::AcqRel);
+                ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
+                HOOK_PROVEN_LIVE.store(false, Ordering::Release);
+                RAW_PROVEN_LIVE.store(false, Ordering::Release);
+                LAST_LL_EVENT_MS.store(0, Ordering::Release);
+
+                let disarm_log = if let Ok(mut guard) = shared_state().try_lock() {
+                    if guard.tracker.has_held_keys() {
+                        let released = guard.tracker.release_all();
+                        if let Some(ref target) = guard.target {
+                            if !released.is_empty() {
+                                let _ = target.cmd_tx.send(SessionCommand::Input(released));
+                            }
+                        }
+                    }
+                    let logged_sid = guard
+                        .target
+                        .as_ref()
+                        .map_or(sid, |t| t.session_id);
+                    guard.target = None;
+                    let ll_calls = HOOK_CALLS.swap(0, Ordering::Relaxed);
+                    let raw_calls = RAW_CALLS.swap(0, Ordering::Relaxed);
+                    let fwd = HOOK_FORWARDED.swap(0, Ordering::Relaxed);
+                    let sys = HOOK_SYS_COMBOS.swap(0, Ordering::Relaxed);
+                    let fg_miss = HOOK_FG_MISMATCH.swap(0, Ordering::Relaxed);
+                    let lock_miss = HOOK_LOCK_MISS.swap(0, Ordering::Relaxed);
+                    let pass = HOOK_PASSTHROUGH.swap(0, Ordering::Relaxed);
+                    Some(format!(
+                        "Keyboard capture disarmed: session={logged_sid} reason=wm_deactivate ll_calls={ll_calls} raw_calls={raw_calls} fwd={fwd} sys={sys} fg_miss={fg_miss} lock_miss={lock_miss} pass={pass}"
+                    ))
+                } else {
+                    None
+                };
+
+                uninstall_raw_input_and_subclass();
+
+                if let Some(tid) = HOOK_THREAD_ID.get().copied().flatten() {
+                    // SAFETY: Requests immediate `UnhookWindowsHookEx` on the dedicated hook thread.
+                    unsafe {
+                        PostThreadMessageW(tid, WM_HOOK_DISARM, 0, 0);
+                    }
+                }
+
+                if let Some(log_msg) = disarm_log {
+                    session_log(&log_msg);
+                }
+            }
+        }
+
+        // Strict live foreground verification: the instant focus leaves `hwnd`, 0% of input is touched.
+        // SAFETY: `GetForegroundWindow` is safe and fast on the window's own UI thread.
+        let fg_ok = unsafe { GetForegroundWindow() == hwnd };
+        let is_active_hwnd = fg_ok && ACTIVE_HWND.load(Ordering::Acquire) == hwnd as isize;
+        let capture_os = ACTIVE_CAPTURE_OS.load(Ordering::Acquire);
+        let raw_active = RAW_INPUT_ACTIVE.load(Ordering::Acquire);
+
+        if msg == WM_INPUT && is_active_hwnd && capture_os {
+            // SAFETY: Zeroed `RAWINPUT` struct is valid prior to `GetRawInputData`.
+            let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+            // SAFETY: Reads keyboard `RAWINPUT` payload for this foreground `WM_INPUT` message.
+            let copied = unsafe {
+                GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    (&mut raw as *mut RAWINPUT).cast(),
+                    &mut size,
+                    header_size,
+                )
+            };
+            if copied != u32::MAX
+                && copied >= header_size
+                && raw.header.dwType == RIM_TYPEKEYBOARD
+            {
+                // SAFETY: `dwType == RIM_TYPEKEYBOARD` guarantees `raw.data.keyboard` is active.
+                let kb = unsafe { raw.data.keyboard };
+                if let Some(raw_ev) = raw_keyboard_to_event(kb.VKey, kb.MakeCode, kb.Flags) {
+                    RAW_CALLS.fetch_add(1, Ordering::Relaxed);
+                    RAW_PROVEN_LIVE.store(true, Ordering::Release);
+                    if !ll_recently_active() {
+                        // SAFETY: `GetAsyncKeyState` is non-blocking and reads physical Ctrl/Alt state.
+                        let alt_down =
+                            unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
+                        let ctrl_down =
+                            unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
+                        let _ = resolve_zero_scan_and_dispatch(
+                            hwnd as isize,
+                            raw_ev,
+                            alt_down,
+                            ctrl_down,
+                        );
+                    }
+                }
+            }
+        }
+
+        if is_active_hwnd && capture_os {
+            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR) {
+                // Suppress local Alt+F4 / Alt menu / Alt beep while focused remote session owns OS combos.
+                return 0;
+            }
+            if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) as u32 == SC_KEYMENU {
+                // Suppress local Alt+Space window menu while focused remote session owns OS combos.
+                return 0;
+            }
+            if matches!(msg, WM_KEYDOWN | WM_KEYUP)
+                && raw_active
+                && RAW_PROVEN_LIVE.load(Ordering::Acquire)
+                && !ll_recently_active()
+            {
+                // Suppress duplicate legacy key messages when foreground Raw Input is actively delivering.
+                return 0;
+            }
+        }
+
+        if prev_ptr != 0 {
+            // SAFETY: Chain all unhandled and `WM_INPUT` cleanup messages to the original `winit` WndProc.
+            unsafe {
+                let prev_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(prev_ptr);
+                CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam)
+            }
+        } else {
+            // SAFETY: Fallback to default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 
     fn ensure_hook_thread() -> Option<u32> {
@@ -527,6 +1000,8 @@ mod win_hook {
             ACTIVE_SESSION_ID.store(0, Ordering::Release);
             ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
             HOOK_PROVEN_LIVE.store(false, Ordering::Release);
+            RAW_PROVEN_LIVE.store(false, Ordering::Release);
+            LAST_LL_EVENT_MS.store(0, Ordering::Release);
             if let Ok(mut guard) = shared_state().try_lock() {
                 if guard.tracker.has_held_keys() {
                     let released = guard.tracker.release_all();
@@ -545,104 +1020,35 @@ mod win_hook {
             }
         }
 
-        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
-        HOOK_PROVEN_LIVE.store(true, Ordering::Release);
-
         let msg = wparam as u32;
         if !matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
             // SAFETY: Delegate non-key messages.
             return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
         }
 
+        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        HOOK_PROVEN_LIVE.store(true, Ordering::Release);
+        LAST_LL_EVENT_MS.store(monotonic_ms(), Ordering::Release);
+
         // SAFETY: `lparam` points to a valid `KBDLLHOOKSTRUCT` while `WH_KEYBOARD_LL` invokes us.
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let mut scan_code = kb.scanCode;
-        let mut extended = (kb.flags & LLKHF_EXTENDED) != 0;
-        if scan_code == 0 {
-            // SAFETY: `MapVirtualKeyW` translates virtual-key codes into XT Set-1 scan codes cleanly.
-            let mapped = unsafe { MapVirtualKeyW(kb.vkCode, MAPVK_VK_TO_VSC_EX) };
-            if (mapped & 0xFF) != 0 {
-                scan_code = mapped & 0xFF;
-                let prefix = (mapped >> 8) & 0xFF;
-                if prefix == 0xE0 || prefix == 0xE1 {
-                    extended = true;
-                }
-            }
-        }
         let raw_ev = RawKeyEvent {
             vk_code: kb.vkCode,
-            scan_code,
-            extended,
+            scan_code: kb.scanCode,
+            extended: (kb.flags & LLKHF_EXTENDED) != 0,
             pressed: (kb.flags & LLKHF_UP) == 0,
-        };
-
-        let Ok(mut guard) = shared_state().try_lock() else {
-            HOOK_LOCK_MISS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: Never block the Win32 LL hook timeout if state mutex is momentarily contended.
-            return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
         };
 
         // SAFETY: `GetAsyncKeyState` is non-blocking and reflects physical Ctrl/Alt state.
         let alt_down = (kb.flags & LLKHF_ALTDOWN) != 0
             || unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 };
         let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
-        if raw_ev.pressed {
-            guard.tracker.sync_external_modifiers(ctrl_down, alt_down);
-        }
 
-        let Some((cmd_tx, capture_os_combos, fs_flag, wake_ui)) = guard.target.as_ref().and_then(|t| {
-            (t.hwnd == fg).then(|| {
-                (
-                    t.cmd_tx.clone(),
-                    t.capture_os_combos,
-                    Arc::clone(&t.fullscreen_toggle_flag),
-                    Arc::clone(&t.wake_ui),
-                )
-            })
-        }) else {
-            HOOK_FG_MISMATCH.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: Target HWND no longer matches foreground window.
-            return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
-        };
-
-        let is_sys = is_system_combo_key(
-            raw_ev.vk_code,
-            alt_down || guard.tracker.alt_held(),
-            ctrl_down || guard.tracker.ctrl_held(),
-        );
-
-        match guard.tracker.process(raw_ev, capture_os_combos) {
-            HookDecision::Forward {
-                events,
-                sync_clipboard,
-            } => {
-                HOOK_FORWARDED.fetch_add(1, Ordering::Relaxed);
-                if is_sys {
-                    HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
-                }
-                if sync_clipboard {
-                    let _ = cmd_tx.send(SessionCommand::SyncClipboardNow);
-                }
-                if !events.is_empty() {
-                    let _ = cmd_tx.send(SessionCommand::Input(events));
-                }
-                1
-            }
-            HookDecision::ToggleFullscreen => {
-                HOOK_SYS_COMBOS.fetch_add(1, Ordering::Relaxed);
-                let released = guard.tracker.release_all();
-                if !released.is_empty() {
-                    let _ = cmd_tx.send(SessionCommand::Input(released));
-                }
-                fs_flag.store(true, Ordering::Release);
-                wake_ui();
-                1
-            }
-            HookDecision::PassThrough => {
-                HOOK_PASSTHROUGH.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: Pass unmatched releases and local-mode keys down to Windows normally.
-                unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) }
-            }
+        if resolve_zero_scan_and_dispatch(fg, raw_ev, alt_down, ctrl_down) {
+            1
+        } else {
+            // SAFETY: Pass unmatched releases and local-mode keys down to Windows normally.
+            unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) }
         }
     }
 
@@ -701,13 +1107,32 @@ mod win_hook {
             return false;
         };
 
-        if HOOK_INSTALLED.load(Ordering::Acquire)
+        let raw_matches = if capture_os_combos {
+            RAW_INPUT_ACTIVE.load(Ordering::Acquire)
+                && SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd
+        } else {
+            !RAW_INPUT_ACTIVE.load(Ordering::Acquire)
+                && SUBCLASSED_HWND.load(Ordering::Acquire) == 0
+        };
+        if (HOOK_INSTALLED.load(Ordering::Acquire)
+            || (capture_os_combos && RAW_INPUT_ACTIVE.load(Ordering::Acquire)))
+            && raw_matches
             && ACTIVE_HWND.load(Ordering::Acquire) == hwnd
             && ACTIVE_SESSION_ID.load(Ordering::Acquire) == session_id
             && ACTIVE_CAPTURE_OS.load(Ordering::Acquire) == capture_os_combos
         {
-            return capture_os_combos && HOOK_PROVEN_LIVE.load(Ordering::Acquire);
+            return capture_os_combos
+                && (HOOK_PROVEN_LIVE.load(Ordering::Acquire)
+                    || RAW_INPUT_ACTIVE.load(Ordering::Acquire));
         }
+
+        // Install/remove foreground Raw Input & WndProc subclass OUTSIDE `shared_state()` lock.
+        if capture_os_combos {
+            install_raw_input_and_subclass(hwnd);
+        } else {
+            uninstall_raw_input_and_subclass();
+        }
+        let raw_ok = RAW_INPUT_ACTIVE.load(Ordering::Acquire);
 
         let armed_log = if let Ok(mut guard) = shared_state().lock() {
             let was_disarmed = guard.target.is_none();
@@ -734,6 +1159,7 @@ mod win_hook {
             if was_disarmed {
                 reset_counters();
                 HOOK_PROVEN_LIVE.store(false, Ordering::Release);
+                RAW_PROVEN_LIVE.store(false, Ordering::Release);
             }
 
             guard.target = Some(CaptureTarget {
@@ -750,7 +1176,7 @@ mod win_hook {
 
             if !same_armed {
                 Some(format!(
-                    "Keyboard hook armed (dedicated-thread): session={session_id} hwnd=0x{hwnd:x} capture_os={capture_os_combos}"
+                    "Keyboard capture armed: session={session_id} hwnd=0x{hwnd:x} capture_os={capture_os_combos} raw_input={raw_ok}"
                 ))
             } else {
                 None
@@ -768,13 +1194,17 @@ mod win_hook {
             session_log(&msg);
         }
 
-        capture_os_combos && HOOK_PROVEN_LIVE.load(Ordering::Acquire)
+        capture_os_combos
+            && (HOOK_PROVEN_LIVE.load(Ordering::Acquire)
+                || RAW_INPUT_ACTIVE.load(Ordering::Acquire))
     }
 
     pub fn clear_capture_target(session_id: u64, reason: &str) {
         if ACTIVE_SESSION_ID.load(Ordering::Acquire) != session_id
             && ACTIVE_HWND.load(Ordering::Acquire) == 0
             && !HOOK_INSTALLED.load(Ordering::Acquire)
+            && !RAW_INPUT_ACTIVE.load(Ordering::Acquire)
+            && SUBCLASSED_HWND.load(Ordering::Acquire) == 0
         {
             return;
         }
@@ -786,11 +1216,16 @@ mod win_hook {
             if !owned_or_none {
                 return;
             }
-            let was_armed = guard.target.is_some() || HOOK_INSTALLED.load(Ordering::Acquire);
+            let was_armed = guard.target.is_some()
+                || HOOK_INSTALLED.load(Ordering::Acquire)
+                || RAW_INPUT_ACTIVE.load(Ordering::Acquire)
+                || SUBCLASSED_HWND.load(Ordering::Acquire) != 0;
             ACTIVE_HWND.store(0, Ordering::Release);
             ACTIVE_SESSION_ID.store(0, Ordering::Release);
             ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
             HOOK_PROVEN_LIVE.store(false, Ordering::Release);
+            RAW_PROVEN_LIVE.store(false, Ordering::Release);
+            LAST_LL_EVENT_MS.store(0, Ordering::Release);
             if guard.tracker.has_held_keys() {
                 let released = guard.tracker.release_all();
                 if let Some(ref target) = guard.target {
@@ -803,13 +1238,14 @@ mod win_hook {
 
             if was_armed {
                 let ll_calls = HOOK_CALLS.swap(0, Ordering::Relaxed);
+                let raw_calls = RAW_CALLS.swap(0, Ordering::Relaxed);
                 let fwd = HOOK_FORWARDED.swap(0, Ordering::Relaxed);
                 let sys = HOOK_SYS_COMBOS.swap(0, Ordering::Relaxed);
                 let fg_miss = HOOK_FG_MISMATCH.swap(0, Ordering::Relaxed);
                 let lock_miss = HOOK_LOCK_MISS.swap(0, Ordering::Relaxed);
                 let pass = HOOK_PASSTHROUGH.swap(0, Ordering::Relaxed);
                 Some(format!(
-                    "Keyboard hook disarmed: session={session_id} reason={reason} ll_calls={ll_calls} fwd={fwd} sys={sys} fg_miss={fg_miss} lock_miss={lock_miss} pass={pass}"
+                    "Keyboard capture disarmed: session={session_id} reason={reason} ll_calls={ll_calls} raw_calls={raw_calls} fwd={fwd} sys={sys} fg_miss={fg_miss} lock_miss={lock_miss} pass={pass}"
                 ))
             } else {
                 None
@@ -817,6 +1253,9 @@ mod win_hook {
         } else {
             None
         };
+
+        // Always restore Raw Input & WndProc subclass OUTSIDE `shared_state()` lock.
+        uninstall_raw_input_and_subclass();
 
         if let Some(tid) = HOOK_THREAD_ID.get().copied().flatten() {
             // SAFETY: Requests asynchronous `UnhookWindowsHookEx` on the dedicated hook thread.
@@ -831,9 +1270,20 @@ mod win_hook {
     }
 
     pub fn capture_mode_status() -> &'static str {
-        if HOOK_PROVEN_LIVE.load(Ordering::Relaxed) {
+        let ll_live = HOOK_PROVEN_LIVE.load(Ordering::Relaxed);
+        let ll_installed = HOOK_INSTALLED.load(Ordering::Relaxed);
+        let raw_active = RAW_INPUT_ACTIVE.load(Ordering::Relaxed);
+        let raw_live = RAW_PROVEN_LIVE.load(Ordering::Relaxed);
+
+        if ll_live && raw_active {
+            "LL hook + Raw Input"
+        } else if ll_live {
             "Low-level hook (active)"
-        } else if HOOK_INSTALLED.load(Ordering::Relaxed) {
+        } else if raw_active && raw_live {
+            "Raw Input (LL hook blocked)"
+        } else if raw_active {
+            "Raw Input + LL hook (ready)"
+        } else if ll_installed {
             "Low-level hook (ready)"
         } else {
             "Window fallback"
@@ -1277,6 +1727,194 @@ mod tests {
                     KeyboardFlags::RELEASE,
                     0x38
                 )],
+                sync_clipboard: false,
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_raw_input_keyboard_events_and_ctrl_alt_end() {
+        assert_eq!(raw_keyboard_to_event(0xFF, 0x1D, 0), None);
+
+        assert_eq!(
+            raw_keyboard_to_event(0x10, 0x2A, 0),
+            Some(RawKeyEvent {
+                vk_code: VK_LSHIFT,
+                scan_code: 0x2A,
+                extended: false,
+                pressed: true,
+            })
+        );
+        assert_eq!(
+            raw_keyboard_to_event(0x10, 0x36, 0x01),
+            Some(RawKeyEvent {
+                vk_code: VK_RSHIFT,
+                scan_code: 0x36,
+                extended: false,
+                pressed: false,
+            })
+        );
+        assert_eq!(
+            raw_keyboard_to_event(0x11, 0x1D, 0x02),
+            Some(RawKeyEvent {
+                vk_code: VK_RCONTROL,
+                scan_code: 0x1D,
+                extended: true,
+                pressed: true,
+            })
+        );
+        assert_eq!(
+            raw_keyboard_to_event(0x12, 0x38, 0x02),
+            Some(RawKeyEvent {
+                vk_code: VK_RMENU,
+                scan_code: 0x38,
+                extended: true,
+                pressed: true,
+            })
+        );
+        assert_eq!(
+            raw_keyboard_to_event(VK_LWIN as u16, 0x5B, 0x02),
+            Some(RawKeyEvent {
+                vk_code: VK_LWIN,
+                scan_code: 0x5B,
+                extended: true,
+                pressed: true,
+            })
+        );
+
+        let mut tracker = HookKeyTracker::new();
+        let ctrl = raw_keyboard_to_event(0x11, 0x1D, 0).unwrap();
+        let alt = raw_keyboard_to_event(0x12, 0x38, 0).unwrap();
+        let end = raw_keyboard_to_event(VK_END as u16, 0x4F, 0x02).unwrap();
+        let _ = tracker.process(ctrl, true);
+        let _ = tracker.process(alt, true);
+        match tracker.process(end, true) {
+            HookDecision::Forward { events, .. } => {
+                assert!(events.contains(&FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::EXTENDED,
+                    0x53
+                )));
+            }
+            other => panic!("expected Forward SAS for RawInput Ctrl+Alt+End, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translates_alt_pageup_and_pagedown_to_remote_alt_tab_switching() {
+        let mut tracker = HookKeyTracker::new();
+
+        // Unmatched PageUp/PageDown releases must pass through untouched
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_PRIOR,
+                    scan_code: 0x49,
+                    extended: true,
+                    pressed: false,
+                },
+                true,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_NEXT,
+                    scan_code: 0x51,
+                    extended: true,
+                    pressed: false,
+                },
+                true,
+            ),
+            HookDecision::PassThrough
+        );
+
+        // Hold LAlt -> Alt+PageUp sends Tab down while Alt stays held, then Tab up on release
+        let _ = tracker.process(
+            RawKeyEvent {
+                vk_code: VK_LMENU,
+                scan_code: 0x38,
+                extended: false,
+                pressed: true,
+            },
+            true,
+        );
+        assert!(is_system_combo_key(
+            VK_PRIOR,
+            tracker.alt_held(),
+            tracker.ctrl_held()
+        ));
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_PRIOR,
+                    scan_code: 0x49,
+                    extended: true,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::empty(),
+                    0x0F
+                )],
+                sync_clipboard: false,
+            }
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_PRIOR,
+                    scan_code: 0x49,
+                    extended: true,
+                    pressed: false,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::RELEASE,
+                    0x0F
+                )],
+                sync_clipboard: false,
+            }
+        );
+
+        // While LAlt is still held -> Alt+PageDown emits LShift+Tab down, then Tab+LShift up
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_NEXT,
+                    scan_code: 0x51,
+                    extended: true,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x0F),
+                ],
+                sync_clipboard: false,
+            }
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_NEXT,
+                    scan_code: 0x51,
+                    extended: true,
+                    pressed: false,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x0F),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2A),
+                ],
                 sync_clipboard: false,
             }
         );

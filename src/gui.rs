@@ -2182,6 +2182,11 @@ impl RdpClientApp {
                 "Alt+Tab / Win",
                 "Forwarded directly to remote PC (configurable per PC in Local resources)",
             );
+            draw_shortcut_row(
+                ui,
+                "Alt+PageUp / PageDown",
+                "Switch remote windows (Alt+Tab / Alt+Shift+Tab; works even if antivirus blocks hooks)",
+            );
             draw_shortcut_row(ui, "Enter", "Connect from password prompt");
         });
     }

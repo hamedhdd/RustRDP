@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.5] - 2026-12-09
+
+### Added
+- **RDP Window-Switching Shortcuts (`Alt+PageUp` / `Alt+PageDown`) (`src/keyboard_hook.rs`, `src/gui.rs`)**:
+  - Added standard Microsoft RDP **`Alt+PageUp` → remote `Alt+Tab`** and **`Alt+PageDown` → remote `Alt+Shift+Tab`** translation inside `HookKeyTracker` and documented the shortcut inside Settings → **Keyboard shortcuts**.
+  - Because `Alt+PageUp` / `Alt+PageDown` are never intercepted by the local Windows shell or blocked by antivirus HIPS rules, remote window switching remains available even when endpoint security (e.g. ESET Security) suppresses `WH_KEYBOARD_LL`.
+
+### Changed
+- **Zero-Interference Dual-Layer Keyboard Capture (`src/keyboard_hook.rs`, `Cargo.toml`)**:
+  - Combined the **`v0.18.4` dedicated non-UI `rdp-kbd-hook` thread** (`WH_KEYBOARD_LL` via `WM_HOOK_ARM`/`WM_HOOK_DISARM`) with **foreground-only Win32 Raw Input (`RIDEV_NOHOTKEYS` + `WM_INPUT`) and guarded `GWLP_WNDPROC` subclassing**.
+  - `WM_INPUT` captures `Win`, `Win+*`, `Alt+F4`, `Alt+Space`, `Alt+Esc`, `Alt+PageUp`/`Alt+PageDown`, and `Ctrl+Alt+End` → remote `Ctrl+Alt+Del` (`SAS`) automatically whenever endpoint security blocks `WH_KEYBOARD_LL`, and yields via monotonic recency tracking (`ll_recently_active()`, `<150ms`) whenever `WH_KEYBOARD_LL` is active.
+  - Updated `capture_mode_status()` labels (`LL hook + Raw Input`, `Low-level hook (active)`, `Raw Input (LL hook blocked)`, `Raw Input + LL hook (ready)`, `Low-level hook (ready)`, `Window fallback`).
+
+### Fixed
+- **Eliminated Local Modifier Stickiness & Focus-Loss Leakage (`src/keyboard_hook.rs`)**:
+  - Handled **`WM_ACTIVATE(WA_INACTIVE)`** directly inside `session_wnd_proc` to immediately release held remote keys, remove Raw Input (`RIDEV_REMOVE`), restore original `GWLP_WNDPROC`, and post `WM_HOOK_DISARM` with 0ms delay when switching windows.
+  - Gated every `session_wnd_proc` interception on live `GetForegroundWindow() == hwnd`, kept unmatched key-up `PassThrough`, and reset `HOOK_PROVEN_LIVE`, `RAW_PROVEN_LIVE`, and `LAST_LL_EVENT_MS` on every disarm so local typing on the host PC is never compromised.
+
 ## [0.18.4] - 2026-12-09
 
 ### Fixed
