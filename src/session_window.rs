@@ -2133,6 +2133,7 @@ impl ActiveSessionWindow {
                         info_kv_row(ui, "Frame rate", &format!("{fps} fps"), true);
                         info_kv_row(ui, "Codec", &codec, false);
                         info_kv_row(ui, "Audio", &audio_status, false);
+                        info_kv_row(ui, "Keyboard", keyboard_hook::capture_mode_status(), false);
                         info_kv_row(ui, "Security", security, false);
                         if !self.renderer_label.is_empty() {
                             let short_renderer = self

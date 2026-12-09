@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.3] - 2026-12-09
+
+### Added
+- **Dual-Layer Keyboard Capture (`WH_KEYBOARD_LL` + Foreground Raw Input `RIDEV_NOHOTKEYS` & `GWLP_WNDPROC` Subclass, `src/keyboard_hook.rs`, `src/session_window.rs`, `Cargo.toml`)**:
+  - Added foreground Win32 **Raw Input (`WM_INPUT`)** registration with **`RIDEV_NOHOTKEYS`** alongside **`GWLP_WNDPROC` subclassing** (`WM_INPUT`, `WM_SYSKEYDOWN`/`WM_SYSKEYUP`, `WM_KEYDOWN`/`WM_KEYUP`, `WM_SYSCOMMAND` `SC_KEYMENU`, and `WM_NCDESTROY` cleanup) targeting the focused session `HWND`.
+  - Automatically falls back to Raw Input whenever endpoint security / HIPS software (e.g., ESET Keyboard Protection) silently blocks `WH_KEYBOARD_LL` (`ll_calls=0`), suppresses local `Win` / `Alt+F4` / `Alt+Space` / `Alt+Esc` shell actions when capturing OS combos, delivers hardware XT Set-1 `MakeCode` events (including `Ctrl+Alt+End` -> remote `Ctrl+Alt+Del`), and yields automatically whenever `WH_KEYBOARD_LL` is active (`HOOK_PROVEN_LIVE`) to avoid duplicate keystrokes.
+  - Added pure `raw_keyboard_to_event()` (`0xFF` fake-prefix filter, `RShift`/`RCtrl`/`AltGr` disambiguation) and surfaced live capture status (`Keyboard: Low-level hook` / `Raw Input (LL hook blocked by AV/HIPS)` / `Raw Input + LL hook`) inside the Connection Quality popover.
+
 ## [0.18.2] - 2026-12-09
 
 ### Fixed

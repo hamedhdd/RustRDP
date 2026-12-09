@@ -26,7 +26,7 @@ rust-rdp-client/
     ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
     ├── graphics.rs     # Multi-backend graphics engine selector & safe fallback (Auto, DX12, Vulkan, OpenGL glow, OpenGL ES wgpu, DX12 WARP, CPU Direct GDI) + VSync modes + adapter scanner
     ├── h264_mf.rs      # Native Windows Media Foundation low-latency H.264 decoder (CLSID_CMSH264DecoderMFT) & NV12 -> RGBA32 converter
-    ├── keyboard_hook.rs # UI-thread dynamic Win32 WH_KEYBOARD_LL hook, external modifier sync, MapVirtualKeyW fallback, XT Set-1 normalizer, & atomic telemetry
+    ├── keyboard_hook.rs # Dual-layer Win32 capture (UI-thread WH_KEYBOARD_LL + foreground Raw Input RIDEV_NOHOTKEYS & WndProc subclassing, XT Set-1 normalizer)
     ├── tls.rs          # Pure-Rust TLS upgrade (rustls) & server public key extraction
     ├── monitors.rs     # Win32 EnumDisplayMonitors enumeration, virtual desktop bounds, MS-RDPEDISP multi-monitor layout
     ├── network.rs      # DirectNetworkClient implementing ironrdp_tokio::AsyncNetworkClient
@@ -62,7 +62,7 @@ rust-rdp-client/
    - `graphics.rs` probes `wgpu` (DirectX 12 / Vulkan / WARP, restricted to DX12 inside `SM_REMOTESESSION`) before event-loop creation, and automatically falls back to `egui_software_backend` + `softbuffer` (pure-Rust CPU GDI) with a one-shot relaunch safety net if no GPU/WARP surface is available.
    - `SharedFramebuffer::take_pending_color_image` converts pending full/partial regions directly into `egui::ColorImage` in a single pass so the UI uploads at most one `set_partial` texture update per VSync.
    - Active RDP sessions render in separate deferred native OS windows (`show_viewport_deferred`) on GPU or direct-blit full-screen / embedded windows (`software_host.rs`) on CPU GDI fallback, featuring a native icon-only RDP connection bar (Pin, 4-bar Connection Quality popover with live codec & audio status, Minimize, Restore/Fullscreen, Close).
-   - Window keyboard/mouse events pass through UI-thread `Win32 WH_KEYBOARD_LL` (`keyboard_hook.rs` installed dynamically when connected/focused, with external modifier sync and atomic transition telemetry into `SessionCommand::Input`, releasing all held keys on focus loss, popovers, or non-connected states) or `InputTranslator` (`input.rs` in fallback mode), while mouse wheel events continue through `forward_input_events` -> `mpsc::UnboundedSender`.
+   - Window keyboard/mouse events pass through dual-layer Win32 capture (`keyboard_hook.rs`: `WH_KEYBOARD_LL` plus foreground `RAWINPUTDEVICE` `RIDEV_NOHOTKEYS` & `GWLP_WNDPROC` subclass fallback when endpoint protection suppresses LL hooks) into `SessionCommand::Input` (releasing all held keys on focus loss, popovers, or non-connected states) or `InputTranslator` (`input.rs` in fallback mode), while mouse wheel events continue through `forward_input_events` -> `mpsc::UnboundedSender`.
 
 ## 3. CLI & Interface Contract
 
