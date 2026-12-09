@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.1] - 2026-12-09
+
+### Fixed
+- **Keyboard Hook Focus Gating (`src/session_window.rs`)**:
+  - Removed `ctx.wants_keyboard_input()` from `sync_keyboard_capture()` — because the remote desktop canvas requests egui focus on hover/click (`response.request_focus()`), `wants_keyboard_input()` was returning `true` on every frame and immediately disarming `WH_KEYBOARD_LL`. Connected sessions now remain armed whenever the session window is active and no popover/external text input holds focus.
+  - Decoupled mouse wheel forwarding (`wheel_active`) from `!self.hook_capturing_all` in `forward_input_events()` so scrolling continues working cleanly while the low-level hook owns keyboard combos, and ensured `render_deferred_contents()` and `render_embedded_session()` disarm the hook across all non-connected states (`CertificatePrompt`, `Reconnecting`, `Failed`).
+- **Low-Level Hook Fast Path & Transition Telemetry (`src/keyboard_hook.rs`, `Cargo.toml`)**:
+  - Added lock-free atomic fast paths (`ACTIVE_HWND`, `ACTIVE_SESSION_ID`, `ACTIVE_CAPTURE_OS`) in `sync_capture_target()` / `clear_capture_target()` to eliminate 60 FPS mutex contention with `ll_keyboard_proc`, passed `GetModuleHandleW(null)` to `SetWindowsHookExW`, and added one-shot install/arm/disarm milestone entries to `session.log`.
+
 ## [0.18.0] - 2026-12-09
 
 ### Added

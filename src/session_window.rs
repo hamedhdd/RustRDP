@@ -119,6 +119,7 @@ pub struct ActiveSessionWindow {
     hook_toggle_fullscreen: Arc<AtomicBool>,
     hook_capturing_all: bool,
     wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    canvas_id: Option<egui::Id>,
 
     rdp_texture: Option<TextureHandle>,
     translator: InputTranslator,
@@ -204,6 +205,7 @@ impl ActiveSessionWindow {
             hook_toggle_fullscreen: Arc::new(AtomicBool::new(false)),
             hook_capturing_all: false,
             wake_ui: None,
+            canvas_id: None,
             rdp_texture: None,
             translator: InputTranslator::default(),
             prev_modifiers: egui::Modifiers::NONE,
@@ -267,14 +269,15 @@ impl ActiveSessionWindow {
     }
 
     fn sync_keyboard_capture(&mut self, ctx: &egui::Context) {
-        let wants_kb = ctx.wants_keyboard_input();
-        let window_focused = if ctx.embed_viewports() {
-            ctx.input(|i| i.viewport().focused != Some(false))
-        } else {
-            ctx.input(|i| i.viewport().focused == Some(true))
-        };
+        let window_focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let other_widget_focused = ctx.embed_viewports()
+            && !self.is_fullscreen
+            && ctx.memory(|m| {
+                m.focused()
+                    .is_some_and(|id| self.canvas_id.is_none_or(|cid| id != cid))
+            });
 
-        if !window_focused || self.show_connection_info || wants_kb {
+        if !window_focused || self.show_connection_info || other_widget_focused {
             self.release_all_keyboard_input();
             return;
         }
@@ -435,10 +438,13 @@ impl ActiveSessionWindow {
 
         self.process_pending_fullscreen(ctx);
 
+        if !matches!(self.status, SessionWindowStatus::Connected) {
+            self.release_all_keyboard_input();
+        }
+
         let mut outcome = SessionViewportOutcome::KeepOpen;
         match self.status.clone() {
             SessionWindowStatus::Connecting => {
-                self.release_all_keyboard_input();
                 let mut keep_open = true;
                 self.render_connecting_screen(ctx, &mut keep_open);
                 if !keep_open {
@@ -1202,6 +1208,9 @@ impl ActiveSessionWindow {
     /// Renders the session when running inside single-window embedded viewport mode
     /// (used automatically by the pure-Rust CPU GDI software fallback in GPU-less RDP sessions).
     fn render_embedded_session(&mut self, ctx: &egui::Context, outcome: &mut SessionViewportOutcome) {
+        if !matches!(self.status, SessionWindowStatus::Connected) {
+            self.release_all_keyboard_input();
+        }
         match self.status.clone() {
             SessionWindowStatus::Connecting => {
                 let mut open = true;
@@ -1636,6 +1645,7 @@ impl ActiveSessionWindow {
             let draw_size = tex_size * scale;
 
             let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+            self.canvas_id = Some(response.id);
             let image_rect = Rect::from_center_size(rect.center(), draw_size);
 
             if response.clicked() || response.hovered() {
@@ -1706,6 +1716,7 @@ impl ActiveSessionWindow {
             let mut out_rect = Rect::NOTHING;
             let mut out_focus = false;
             let mut out_clicked = false;
+            let mut out_id = None;
             egui::ScrollArea::both()
                 .id_salt(("rdp_scroll", self.viewport_id))
                 .auto_shrink([false, false])
@@ -1721,10 +1732,12 @@ impl ActiveSessionWindow {
                     if response.clicked() || response.hovered() {
                         response.request_focus();
                     }
+                    out_id = Some(response.id);
                     out_rect = rect;
                     out_focus = response.has_focus();
                     out_clicked = response.clicked();
                 });
+            self.canvas_id = out_id;
             (out_rect, out_focus, out_clicked)
         } else {
             let avail = ui.available_size();
@@ -1732,6 +1745,7 @@ impl ActiveSessionWindow {
             let draw_size = tex_size * scale;
 
             let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+            self.canvas_id = Some(response.id);
             let image_rect = Rect::from_center_size(rect.center(), draw_size);
 
             ui.painter().image(
@@ -2227,8 +2241,8 @@ impl ActiveSessionWindow {
         let mut coalesced_move: Option<(u16, u16)> = None;
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
-        let keyboard_active = !self.hook_capturing_all
-            && (has_focus || self.is_fullscreen || !ctx.wants_keyboard_input());
+        let wheel_active = has_focus || self.is_fullscreen || !ctx.wants_keyboard_input();
+        let keyboard_active = !self.hook_capturing_all && wheel_active;
 
         // Always sync modifier state BEFORE key events so combos (Ctrl+A, Alt+F4, Shift+Tab, etc.)
         // arrive on the remote PC with the modifier already held down.
@@ -2257,7 +2271,7 @@ impl ActiveSessionWindow {
                     }
                 }
                 egui::Event::MouseWheel { delta, .. } => {
-                    if keyboard_active {
+                    if wheel_active {
                         pending.extend(self.translator.on_mouse_wheel(delta));
                     }
                 }

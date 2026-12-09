@@ -328,11 +328,12 @@ pub fn build_ctrl_alt_del_sequence() -> Vec<FastPathInputEvent> {
 
 #[cfg(windows)]
 mod win_hook {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use ironrdp::input::synchronize_event;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
     };
@@ -342,6 +343,8 @@ mod win_hook {
         LLKHF_EXTENDED, LLKHF_UP, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
     };
+
+    use crate::telemetry::session_log;
 
     use super::*;
 
@@ -361,6 +364,8 @@ mod win_hook {
     }
 
     static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ACTIVE_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE_CAPTURE_OS: AtomicBool = AtomicBool::new(false);
     static SHARED_STATE: OnceLock<Mutex<HookSharedState>> = OnceLock::new();
     static HOOK_THREAD_INIT: OnceLock<bool> = OnceLock::new();
 
@@ -383,9 +388,11 @@ mod win_hook {
                     // SAFETY: Low-level keyboard hook callback stays non-blocking and drains a
                     // standard Win32 message loop for this dedicated thread until process exit.
                     unsafe {
+                        let hmod = GetModuleHandleW(std::ptr::null());
                         let hook: HHOOK =
-                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
                         let ok = !hook.is_null();
+                        session_log(&format!("Keyboard hook WH_KEYBOARD_LL installed={ok}"));
                         let _ = tx.send(ok);
                         if !ok {
                             return;
@@ -428,6 +435,9 @@ mod win_hook {
                     }
                 }
                 ACTIVE_HWND.store(0, Ordering::Release);
+                ACTIVE_SESSION_ID.store(0, Ordering::Release);
+                ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
+                guard.target = None;
             }
             // SAFETY: Delegate when another window is foreground.
             return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
@@ -551,8 +561,20 @@ mod win_hook {
             return false;
         };
 
+        if ACTIVE_HWND.load(Ordering::Acquire) == hwnd
+            && ACTIVE_SESSION_ID.load(Ordering::Acquire) == session_id
+            && ACTIVE_CAPTURE_OS.load(Ordering::Acquire) == capture_os_combos
+        {
+            return capture_os_combos;
+        }
+
         if let Ok(mut guard) = shared_state().lock() {
             let prev_session = guard.target.as_ref().map(|t| t.session_id);
+            let same_armed = guard.target.as_ref().is_some_and(|t| {
+                t.session_id == session_id
+                    && t.hwnd == hwnd
+                    && t.capture_os_combos == capture_os_combos
+            });
             if prev_session.is_some_and(|id| id != session_id) && guard.tracker.has_held_keys() {
                 let released = guard.tracker.release_all();
                 if let Some(ref prev_target) = guard.target {
@@ -575,7 +597,14 @@ mod win_hook {
                 fullscreen_toggle_flag: Arc::clone(fullscreen_toggle_flag),
                 wake_ui,
             });
+            ACTIVE_SESSION_ID.store(session_id, Ordering::Release);
+            ACTIVE_CAPTURE_OS.store(capture_os_combos, Ordering::Release);
             ACTIVE_HWND.store(hwnd, Ordering::Release);
+            if !same_armed {
+                session_log(&format!(
+                    "Keyboard hook armed: session={session_id} capture_os={capture_os_combos}"
+                ));
+            }
             capture_os_combos
         } else {
             false
@@ -583,10 +612,17 @@ mod win_hook {
     }
 
     pub fn clear_capture_target(session_id: u64) {
+        if ACTIVE_SESSION_ID.load(Ordering::Acquire) != session_id
+            && ACTIVE_HWND.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
         if let Ok(mut guard) = shared_state().lock() {
             let matches = guard.target.as_ref().is_some_and(|t| t.session_id == session_id);
             if matches {
                 ACTIVE_HWND.store(0, Ordering::Release);
+                ACTIVE_SESSION_ID.store(0, Ordering::Release);
+                ACTIVE_CAPTURE_OS.store(false, Ordering::Release);
                 if guard.tracker.has_held_keys() {
                     let released = guard.tracker.release_all();
                     if let Some(ref target) = guard.target {
@@ -596,6 +632,7 @@ mod win_hook {
                     }
                 }
                 guard.target = None;
+                session_log(&format!("Keyboard hook disarmed: session={session_id}"));
             }
         }
     }
@@ -811,6 +848,111 @@ mod tests {
                 true,
             ),
             HookDecision::ToggleFullscreen
+        );
+    }
+
+    #[test]
+    fn forwards_alt_f4_ctrl_shift_esc_and_win_d_when_os_capture_enabled() {
+        // Alt+F4 -> Forward LAlt + F4 (never closes local session window)
+        let mut tracker = HookKeyTracker::new();
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_LMENU,
+                    scan_code: 0x38,
+                    extended: false,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38)],
+                sync_clipboard: false,
+            }
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: 0x73, // VK_F4
+                    scan_code: 0x3E,
+                    extended: false,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x3E)],
+                sync_clipboard: false,
+            }
+        );
+
+        // Ctrl+Shift+Esc -> Forward LCtrl + LShift + Esc
+        let mut tracker = HookKeyTracker::new();
+        let _ = tracker.process(
+            RawKeyEvent {
+                vk_code: VK_LCONTROL,
+                scan_code: 0x1D,
+                extended: false,
+                pressed: true,
+            },
+            true,
+        );
+        let _ = tracker.process(
+            RawKeyEvent {
+                vk_code: VK_LSHIFT,
+                scan_code: 0x2A,
+                extended: false,
+                pressed: true,
+            },
+            true,
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_ESCAPE,
+                    scan_code: 0x01,
+                    extended: false,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01)],
+                sync_clipboard: false,
+            }
+        );
+
+        // Win+D -> Forward LWin(EXTENDED) + D
+        let mut tracker = HookKeyTracker::new();
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: VK_LWIN,
+                    scan_code: 0x5B,
+                    extended: true,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x5B)],
+                sync_clipboard: false,
+            }
+        );
+        assert_eq!(
+            tracker.process(
+                RawKeyEvent {
+                    vk_code: 0x44, // 'D'
+                    scan_code: 0x20,
+                    extended: false,
+                    pressed: true,
+                },
+                true,
+            ),
+            HookDecision::Forward {
+                events: vec![FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x20)],
+                sync_clipboard: false,
+            }
         );
     }
 }
