@@ -6,6 +6,7 @@ mod clearcodec;
 mod clipboard;
 mod config;
 mod connector;
+mod credentials;
 mod drive;
 mod dvc;
 mod egfx;
@@ -26,6 +27,7 @@ mod storage;
 mod telemetry;
 mod theme;
 mod tls;
+mod updater;
 
 use std::sync::Arc;
 
@@ -50,6 +52,7 @@ fn init_logging() {
 fn main() {
     init_logging();
     install_crash_reporter();
+    updater::cleanup_previous_binary();
 
     if let Err(err) = run() {
         let msg = format!("RustRDP could not start:\n\n{err}");

@@ -16,11 +16,12 @@ rust-rdp-client/
 ├── CHANGELOG.md        # Keep a Changelog history
 ├── PROJECT_MAP.md      # Living codebase map
 └── src/
-    ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, headless vs GUI
-    ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / RDP toolbar icon painters
+    ├── main.rs         # Composition root: Windows GUI subsystem, CLI parsing, logging, update cleanup, headless vs GUI
+    ├── artwork.rs      # Procedural cobalt bloom PC card texture & crisp 1.5px vector UI / key / RDP toolbar icon painters
     ├── audio.rs        # Self-contained [MS-RDPEA] RDPSND engine (AUDIO_PLAYBACK_DVC + static rdpsnd + IMA/MS-ADPCM decoders + Win32 waveOut playback)
     ├── clearcodec.rs   # Pure-Rust [MS-RDPEGFX] ClearCodec decoder (glyph cache, residual RLE, V-bar bands, Raw/RLEX/NSCodec subcodecs)
     ├── config.rs       # CliArgs, RdpConfig, BandwidthPreset, ColorDepth, AudioMode, ExperienceConfig (incl. adaptive_gfx), LocalResourcesConfig
+    ├── credentials.rs  # Secure Password Store backed by Windows Credential Manager (CredWriteW/CredReadW/CredDeleteW, DPAPI) + volatile zeroization
     ├── dvc.rs          # Custom [MS-RDPEDYC] V2 DVC manager (EchoDvc, RdpGfxDvc, AUDIO_PLAYBACK_DVC, active-channel alias guard, ZGFX, DISP)
     ├── egfx.rs         # [MS-RDPEGFX] Adaptive Graphics Pipeline DVC (H.264 AVC420, ClearCodec, RFX, Planar, FrameAcknowledge flow control)
     ├── error.rs        # Typed RdpClientError, connection/auth/network error classifier (classify_connection_error), and source-chain formatter
@@ -39,15 +40,16 @@ rust-rdp-client/
     ├── session.rs      # Buffered PDU draining loop, immediate DVC ack flush, FrameMarker batching, live codec & Perf(5s) telemetry, DeactivateAll
     ├── session_window.rs # Independent RDP session viewport (show_viewport_deferred on GPU, direct-blit GDI in CPU mode, canvas-aware hook focus gating, connection bar)
     ├── software_host.rs  # Direct zero-copy Win32 GDI BitBlt host (winit + softbuffer present_with_damage + egui chrome)
-    ├── storage.rs      # Multi-PC ProfileStore persistence (profiles.json, excluding passwords) + renderer/VSync settings + legacy migration
+    ├── storage.rs      # Multi-PC ProfileStore + SavedCredentialMeta + auto_check_updates persistence (never stores passwords)
     ├── telemetry.rs    # Lock-minimal SessionTelemetry (live codec/audio state, EGFX FPS/decode counters, privacy-safe %APPDATA%\RustRDP\session.log)
     ├── theme.rs        # Windows 11 Fluent 2 Dark tokens & native Segoe UI / Cascadia Mono font loader
-    └── gui.rs          # Windows 11 Devices gallery main window, Add/Edit PC flow, and multi-session orchestration
+    ├── updater.rs      # Verified GitHub Releases auto-updater (WinHTTP TLS 1.2/1.3, host allow-list, SHA-256 + PE validation, atomic NTFS swap)
+    └── gui.rs          # Windows 11 Devices gallery, Password store, Settings -> Updates, Add/Edit PC flow, and multi-session orchestration
 ```
 
 ## 2. Data & Telemetry Flow
 
-1. **Startup & Config**: `main.rs` parses `CliArgs` -> `RdpConfig::from_cli`.
+1. **Startup, Config & Auto-Update (`main.rs`, `updater.rs`, `credentials.rs`)**: `main.rs` cleans up any previous `.old` executable left after a self-update, parses `CliArgs` -> `RdpConfig::from_cli`, and launches the GUI where `RdpClientApp` runs a non-blocking GitHub `/releases/latest` check (`updater.rs`) when `auto_check_updates` is enabled and resolves saved passwords on demand from Windows Credential Manager (`credentials.rs`).
 2. **Handshake (`connector.rs`)**:
    - `TcpStream::connect` -> `TokioFramed`
    - `connect_begin` (X.224 Negotiation)

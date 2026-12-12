@@ -393,3 +393,15 @@ pub fn draw_scale_mode_icon(painter: &egui::Painter, rect: Rect, one_to_one: boo
         painter.rect_filled(inner, CornerRadius::same(1), color);
     }
 }
+
+/// Draws a crisp 1.5px vector key icon for the Password Store navigation rail item.
+pub fn draw_key_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    // Key bow (ring) on left
+    painter.circle_stroke(Pos2::new(c.x - 3.6, c.y), 3.4, stroke);
+    // Key blade extending right + teeth
+    painter.line_segment([Pos2::new(c.x - 0.2, c.y), Pos2::new(c.x + 7.0, c.y)], stroke);
+    painter.line_segment([Pos2::new(c.x + 4.2, c.y), Pos2::new(c.x + 4.2, c.y + 3.0)], stroke);
+    painter.line_segment([Pos2::new(c.x + 6.6, c.y), Pos2::new(c.x + 6.6, c.y + 2.4)], stroke);
+}

@@ -85,6 +85,12 @@ pub struct PcProfile {
     /// Unix epoch timestamp (seconds) of the last successful connection, for Recent sorting.
     #[serde(default)]
     pub last_connected_at: Option<u64>,
+    /// Optional link to a reusable entry in `ProfileStore::credentials` (secret lives in Windows Credential Manager).
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    /// True when a per-PC secret is stored in Windows Credential Manager (`RustRDP/pc/<id>`).
+    #[serde(default)]
+    pub has_stored_secret: bool,
 }
 
 impl PcProfile {
@@ -115,6 +121,8 @@ impl PcProfile {
             resources: LocalResourcesConfig::default(),
             trusted_cert_fingerprint: None,
             last_connected_at: None,
+            credential_id: None,
+            has_stored_secret: false,
         }
     }
 
@@ -163,6 +171,50 @@ impl SortMode {
     }
 }
 
+/// Non-secret metadata for a reusable Password Store entry.
+/// The actual secret is stored encrypted inside Windows Credential Manager (`RustRDP/vault/<id>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedCredentialMeta {
+    pub id: String,
+    pub label: String,
+    pub username: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl SavedCredentialMeta {
+    pub fn new(label: String, username: String, domain: String) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            id: format!("cred-{}", now.as_nanos()),
+            label,
+            username,
+            domain,
+            updated_at: now.as_secs(),
+        }
+    }
+
+    pub fn touch_updated_at(&mut self) {
+        self.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(self.updated_at);
+    }
+
+    pub fn display_account(&self) -> String {
+        let dom = self.domain.trim();
+        if dom.is_empty() {
+            self.username.clone()
+        } else {
+            format!("{dom}\\{}", self.username)
+        }
+    }
+}
+
 /// Persisted gallery of saved remote PCs and UI view preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileStore {
@@ -178,6 +230,12 @@ pub struct ProfileStore {
     pub renderer_preference: RendererPreference,
     #[serde(default)]
     pub present_mode: PresentModePreference,
+    /// Reusable named credential metadata (secrets live strictly in Windows Credential Manager).
+    #[serde(default)]
+    pub credentials: Vec<SavedCredentialMeta>,
+    /// Automatically check GitHub Releases for newer RustRDP versions on launch.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for ProfileStore {
@@ -189,6 +247,8 @@ impl Default for ProfileStore {
             grid_view: true,
             renderer_preference: RendererPreference::Auto,
             present_mode: PresentModePreference::AutoNoVsync,
+            credentials: Vec::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -295,6 +355,14 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("rust_rdp_profiles_test_{}.json", std::process::id()));
 
+        let mut cred = SavedCredentialMeta::new(
+            "Corp Admin".to_owned(),
+            "alice".to_owned(),
+            "CORP".to_owned(),
+        );
+        cred.id = "cred-100".to_owned();
+        cred.updated_at = 1797000000;
+
         let mut pc = PcProfile::new_default();
         pc.name = "Workstation".to_owned();
         pc.host = "rdp.example.com".to_owned();
@@ -302,6 +370,8 @@ mod tests {
         pc.username = "alice".to_owned();
         pc.favorite = true;
         pc.monitor_mode = MonitorMode::AllMonitors;
+        pc.credential_id = Some(cred.id.clone());
+        pc.has_stored_secret = false;
 
         let store = ProfileStore {
             profiles: vec![pc],
@@ -310,6 +380,8 @@ mod tests {
             grid_view: true,
             renderer_preference: RendererPreference::Vulkan,
             present_mode: PresentModePreference::Mailbox,
+            credentials: vec![cred],
+            auto_check_updates: true,
         };
 
         save_store_to_path(&path, &store).expect("save store");

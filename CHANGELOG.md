@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-12
+
+### Added
+- **Secure Password Store (`src/credentials.rs`, `src/storage.rs`, `src/gui.rs`, `src/artwork.rs`)**:
+  - Added a dedicated **Password store** navigation section (`Passwords`) backed strictly by **Windows Credential Manager** (`advapi32.dll` `CredWriteW`/`CredReadW`/`CredDeleteW`/`CredFree` with `CRED_TYPE_GENERIC` + `CRED_PERSIST_LOCAL_MACHINE`), providing OS-managed per-user DPAPI encryption with zero plaintext fallback.
+  - Supports reusable named credentials (`RustRDP/vault/<id>`) selectable in Add/Edit PC (`Credential source`) across multiple PCs, plus optional per-PC remembered passwords (`RustRDP/pc/<id>`) via PC Editor or **"Remember password securely"** on the connect prompt, enabling one-click connect, automatic secret update on credential retry, and explicit **Forget** / **Delete** cleanup.
+  - Added `SavedCredentialMeta`, `PcProfile::credential_id`, `PcProfile::has_stored_secret`, and `ProfileStore::credentials` in `profiles.json` (metadata only — passwords are never persisted to JSON).
+- **Verified GitHub Auto-Updater (`src/updater.rs`, `src/main.rs`, `src/gui.rs`, `src/storage.rs`, `Cargo.toml`)**:
+  - Added built-in GitHub Releases auto-updating (`https://api.github.com/repos/hamedhdd/RustRDP/releases/latest`) over native Windows **WinHTTP** enforcing HTTPS port 443, TLS 1.2/1.3, manual redirect verification against a strict GitHub / `*.githubusercontent.com` host allow-list, size limits (1 MB JSON / 128 MB binary), and `ProfileStore::auto_check_updates` startup checking.
+  - Added **Settings → Updates** card, quiet update banner & rail indicator dot when a newer release exists, live download progress bar, atomic same-volume NTFS executable swap (`RustRDP.exe` → `RustRDP.exe.old`, `<exe>.new.<pid>` → `RustRDP.exe`) with rollback on failure, and startup cleanup of `RustRDP.exe.old` (`updater::cleanup_previous_binary()`).
+
+### Security
+- **Fail-Closed Update Verification & Memory Hygiene (`src/updater.rs`, `src/credentials.rs`, `src/gui.rs`)**:
+  - Enforced constant-time SHA-256 verification against `RustRDP.exe.sha256` (or release notes checksum) plus Windows PE header (`MZ` + `PE\0\0`) verification before replacing `RustRDP.exe`, with zero shell/batch execution.
+  - Added volatile memory zeroization (`zeroize_bytes` / `zeroize_string`) and `Drop` zeroization across credential editors and password prompts.
+
 ## [0.18.5] - 2026-12-09
 
 ### Added

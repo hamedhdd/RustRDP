@@ -10,14 +10,15 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::artwork::{
-    create_pc_card_texture, draw_dots_icon, draw_gear_icon, draw_grid_icon, draw_list_icon,
-    draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
+    create_pc_card_texture, draw_dots_icon, draw_gear_icon, draw_grid_icon, draw_key_icon,
+    draw_list_icon, draw_monitor_icon, draw_plus_icon, draw_search_icon, draw_star_icon,
 };
 use crate::clipboard::NativeClipboardHost;
 use crate::config::{
     AudioMode, BandwidthPreset, CliArgs, ColorDepth, KeyboardHookMode, RdpConfig, SecurityMode,
 };
 use crate::connector::connect_rdp;
+use crate::credentials;
 use crate::error::{
     classify_connection_error, ConnectionErrorCategory, ConnectionErrorInfo, RdpClientError, Result,
 };
@@ -35,18 +36,20 @@ use crate::session_window::{
     ActiveSessionWindow, SessionEvent, SessionViewportOutcome, SessionWindowStatus,
 };
 use crate::software_host::DirectBlitTarget;
-use crate::storage::{self, PcProfile, ProfileStore, SortMode};
+use crate::storage::{self, PcProfile, ProfileStore, SavedCredentialMeta, SortMode};
 use crate::telemetry::SessionTelemetry;
 use crate::theme::{
     configure_windows11_theme, ACCENT, ACCENT_TEXT, CARD_BG, CARD_FOOTER, CARD_FOOTER_HOVER,
     CONTROL_BG, CONTROL_HOVER, ERR_BG, ERR_BORDER, ERR_TEXT, LAYER_BG, LIVE_GREEN, MICA_RAIL,
     STROKE_CONTROL, STROKE_STRONG, STROKE_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateProgress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavSection {
     Favorites,
     Devices,
+    Passwords,
     Settings,
 }
 
@@ -77,7 +80,18 @@ struct PcEditorState {
     port_text: String,
     width_text: String,
     height_text: String,
+    password_input: String,
+    show_password: bool,
+    save_password_checked: bool,
+    clear_saved_password: bool,
+    has_existing_saved_password: bool,
     validation_error: Option<String>,
+}
+
+impl Drop for PcEditorState {
+    fn drop(&mut self) {
+        credentials::zeroize_string(&mut self.password_input);
+    }
 }
 
 impl PcEditorState {
@@ -93,6 +107,7 @@ impl PcEditorState {
         let port_text = profile.port.to_string();
         let width_text = profile.width.to_string();
         let height_text = profile.height.to_string();
+        let has_saved = !is_new && profile.has_stored_secret;
         Self {
             is_new,
             tab: EditorTab::General,
@@ -100,6 +115,11 @@ impl PcEditorState {
             port_text,
             width_text,
             height_text,
+            password_input: String::new(),
+            show_password: false,
+            save_password_checked: has_saved,
+            clear_saved_password: false,
+            has_existing_saved_password: has_saved,
             validation_error: None,
         }
     }
@@ -149,8 +169,51 @@ struct ConnectPrompt {
     username: String,
     password: String,
     show_password: bool,
+    remember_password: bool,
     focused_once: bool,
     validation_error: Option<String>,
+}
+
+impl Drop for ConnectPrompt {
+    fn drop(&mut self) {
+        credentials::zeroize_string(&mut self.password);
+    }
+}
+
+/// Modal state for creating or updating a reusable Password Store entry.
+struct CredentialEditorState {
+    editing_id: Option<String>,
+    label: String,
+    username: String,
+    domain: String,
+    password: String,
+    show_password: bool,
+    validation_error: Option<String>,
+}
+
+impl Drop for CredentialEditorState {
+    fn drop(&mut self) {
+        credentials::zeroize_string(&mut self.password);
+    }
+}
+
+#[derive(Clone)]
+enum AppUpdateState {
+    Idle,
+    Checking {
+        silent: bool,
+    },
+    UpToDate {
+        checked_version: String,
+    },
+    Available(ReleaseInfo),
+    Installing {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+        stage: String,
+    },
+    Error(String),
 }
 
 /// Main `eframe` application hosting the Windows 11 Fluent 2 Devices gallery
@@ -162,10 +225,17 @@ pub struct RdpClientApp {
     search_query: String,
     remote_pcs_expanded: bool,
     editor: Option<PcEditorState>,
+    credential_editor: Option<CredentialEditorState>,
     connect_prompt: Option<ConnectPrompt>,
     rdp_import_path: Option<String>,
     banner_error: Option<String>,
     banner_notice: Option<String>,
+
+    update_state: AppUpdateState,
+    update_dismissed_tag: Option<String>,
+    update_check_rx: Option<std::sync::mpsc::Receiver<std::result::Result<UpdateCheckOutcome, String>>>,
+    update_install_rx: Option<std::sync::mpsc::Receiver<UpdateProgress>>,
+    startup_update_checked: bool,
 
     next_session_seq: u64,
     sessions: Vec<Arc<Mutex<ActiveSessionWindow>>>,
@@ -220,10 +290,16 @@ impl RdpClientApp {
             search_query: String::new(),
             remote_pcs_expanded: true,
             editor: None,
+            credential_editor: None,
             connect_prompt: None,
             rdp_import_path: None,
             banner_error: None,
             banner_notice: graphics_info.startup_notice.clone(),
+            update_state: AppUpdateState::Idle,
+            update_dismissed_tag: None,
+            update_check_rx: None,
+            update_install_rx: None,
+            startup_update_checked: false,
             next_session_seq: 1,
             sessions: Vec::new(),
             card_texture: None,
@@ -242,6 +318,253 @@ impl RdpClientApp {
 
     pub fn take_direct_blit_target(&mut self) -> Option<DirectBlitTarget> {
         self.last_direct_blit_target.take()
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_check_rx = Some(rx);
+        self.update_state = AppUpdateState::Checking { silent };
+        let wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("rdp-update-check".to_owned())
+            .spawn(move || {
+                let res = updater::check_for_updates();
+                let _ = tx.send(res);
+                wake.request_repaint_of(egui::ViewportId::ROOT);
+            })
+            .ok();
+    }
+
+    fn start_update_install(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
+        if self.update_install_rx.is_some() || self.update_check_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_install_rx = Some(rx);
+        let rel_clone = release.clone();
+        let total = (release.asset_size > 0).then_some(release.asset_size);
+        self.update_state = AppUpdateState::Installing {
+            release,
+            downloaded: 0,
+            total,
+            stage: "Preparing download".to_owned(),
+        };
+        let wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("rdp-update-install".to_owned())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let wake_prog = wake.clone();
+                let res = updater::download_verify_and_stage_install(&rel_clone, move |progress| {
+                    let _ = tx_prog.send(progress);
+                    wake_prog.request_repaint_of(egui::ViewportId::ROOT);
+                });
+                match res {
+                    Ok(_) => {
+                        let _ = tx.send(UpdateProgress::ReadyToRestart {
+                            new_version: rel_clone.tag_name.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateProgress::Failed(err));
+                    }
+                }
+                wake.request_repaint_of(egui::ViewportId::ROOT);
+            })
+            .ok();
+    }
+
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.update_check_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(UpdateCheckOutcome::UpToDate { latest, .. })) => {
+                    let silent = matches!(self.update_state, AppUpdateState::Checking { silent: true });
+                    if silent {
+                        self.update_state = AppUpdateState::Idle;
+                    } else {
+                        self.update_state = AppUpdateState::UpToDate {
+                            checked_version: format!("v{latest}"),
+                        };
+                    }
+                }
+                Ok(Ok(UpdateCheckOutcome::UpdateAvailable(rel))) => {
+                    self.update_dismissed_tag = None;
+                    self.update_state = AppUpdateState::Available(rel);
+                }
+                Ok(Err(err)) => {
+                    let silent = matches!(self.update_state, AppUpdateState::Checking { silent: true });
+                    self.update_state = if silent {
+                        AppUpdateState::Idle
+                    } else {
+                        AppUpdateState::Error(err)
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.update_check_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_state = AppUpdateState::Idle;
+                }
+            }
+        }
+
+        if let Some(rx) = self.update_install_rx.take() {
+            let mut keep_rx = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(UpdateProgress::Downloading { downloaded, total }) => {
+                        if let AppUpdateState::Installing {
+                            downloaded: ref mut d,
+                            total: ref mut t,
+                            stage: ref mut s,
+                            ..
+                        } = self.update_state
+                        {
+                            *d = downloaded;
+                            if total.is_some() {
+                                *t = total;
+                            }
+                            *s = if let Some(tot) = *t {
+                                format!(
+                                    "Downloading {:.1} / {:.1} MB",
+                                    downloaded as f64 / 1_048_576.0,
+                                    tot as f64 / 1_048_576.0
+                                )
+                            } else {
+                                format!("Downloading {:.1} MB", downloaded as f64 / 1_048_576.0)
+                            };
+                        }
+                    }
+                    Ok(UpdateProgress::Verifying) => {
+                        if let AppUpdateState::Installing { ref mut stage, .. } = self.update_state {
+                            *stage = "Verifying SHA-256 and PE signature".to_owned();
+                        }
+                    }
+                    Ok(UpdateProgress::Installing) => {
+                        if let AppUpdateState::Installing { ref mut stage, .. } = self.update_state {
+                            *stage = "Applying update".to_owned();
+                        }
+                    }
+                    Ok(UpdateProgress::ReadyToRestart { new_version }) => {
+                        keep_rx = false;
+                        for s in &self.sessions {
+                            if let Ok(g) = s.lock() {
+                                g.request_disconnect();
+                            }
+                        }
+                        match std::env::current_exe()
+                            .and_then(|exe| updater::launch_updated_binary(&exe))
+                        {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "Updated to {new_version}, but automatic relaunch failed: {err}"
+                                );
+                                self.update_state = AppUpdateState::Error(msg.clone());
+                                self.banner_error = Some(msg);
+                            }
+                        }
+                        break;
+                    }
+                    Ok(UpdateProgress::Failed(err)) => {
+                        keep_rx = false;
+                        self.update_state = AppUpdateState::Error(err.clone());
+                        self.banner_error = Some(format!("Update failed: {err}"));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        keep_rx = false;
+                        break;
+                    }
+                }
+            }
+            if keep_rx {
+                self.update_install_rx = Some(rx);
+            }
+        }
+    }
+
+    fn open_connect_prompt(&mut self, mut pc: PcProfile, notice: Option<String>) {
+        if let Some(cred) = pc
+            .credential_id
+            .as_ref()
+            .and_then(|cid| self.store.credentials.iter().find(|c| &c.id == cid))
+        {
+            pc.username = cred.username.clone();
+            pc.domain = cred.domain.clone();
+        }
+        let username = pc.username.clone();
+        self.connect_prompt = Some(ConnectPrompt {
+            profile: pc,
+            username,
+            password: String::new(),
+            show_password: false,
+            remember_password: false,
+            focused_once: false,
+            validation_error: notice,
+        });
+    }
+
+    fn initiate_connect(&mut self, ctx: &egui::Context, mut pc: PcProfile, force_prompt: bool) {
+        if !force_prompt {
+            if let Some(cred) = pc
+                .credential_id
+                .as_ref()
+                .and_then(|cid| self.store.credentials.iter().find(|c| &c.id == cid))
+                .cloned()
+            {
+                pc.username = cred.username.clone();
+                pc.domain = cred.domain.clone();
+                match credentials::load_vault_secret(&cred.id) {
+                    Ok(Some(secret)) => {
+                        self.launch_session_window(ctx, pc, secret);
+                        return;
+                    }
+                    Ok(None) => {
+                        self.open_connect_prompt(
+                            pc,
+                            Some("Saved credential password was not found in Windows Credential Manager.".to_owned()),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        self.open_connect_prompt(pc, Some(err));
+                        return;
+                    }
+                }
+            } else if pc.has_stored_secret {
+                match credentials::load_profile_secret(&pc.id) {
+                    Ok(Some(secret)) => {
+                        self.launch_session_window(ctx, pc, secret);
+                        return;
+                    }
+                    Ok(None) => {
+                        if let Some(stored) = self.store.profiles.iter_mut().find(|p| p.id == pc.id)
+                        {
+                            stored.has_stored_secret = false;
+                            storage::save_profiles(&self.store);
+                        }
+                        pc.has_stored_secret = false;
+                        self.open_connect_prompt(
+                            pc,
+                            Some("Saved password was missing from Windows Credential Manager; enter password again.".to_owned()),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        self.open_connect_prompt(pc, Some(err));
+                        return;
+                    }
+                }
+            }
+        }
+        self.open_connect_prompt(pc, None);
     }
 
     fn launch_session_window(&mut self, ctx: &egui::Context, profile: PcProfile, password: String) {
@@ -587,6 +910,24 @@ impl RdpClientApp {
                         self.editor = None;
                     }
 
+                    ui.add_space(4.0);
+
+                    if rail_nav_item(
+                        ui,
+                        "Passwords",
+                        self.nav == NavSection::Passwords && self.editor.is_none(),
+                        |p, r, active| {
+                            draw_key_icon(
+                                p,
+                                r,
+                                if active { ACCENT } else { TEXT_SECONDARY },
+                            )
+                        },
+                    ) {
+                        self.nav = NavSection::Passwords;
+                        self.editor = None;
+                    }
+
                     ui.add_space(8.0);
                     let (sep_rect, _) =
                         ui.allocate_exact_size(egui::vec2(36.0, 1.0), Sense::hover());
@@ -604,12 +945,20 @@ impl RdpClientApp {
                 });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let update_badge = matches!(self.update_state, AppUpdateState::Available(_));
                     if rail_nav_item(
                         ui,
                         "Settings",
                         self.nav == NavSection::Settings && self.editor.is_none(),
                         |p, r, active| {
-                            draw_gear_icon(p, r, if active { ACCENT } else { TEXT_SECONDARY })
+                            draw_gear_icon(p, r, if active { ACCENT } else { TEXT_SECONDARY });
+                            if update_badge {
+                                p.circle_filled(
+                                    Pos2::new(r.right() - 1.0, r.top() + 1.0),
+                                    3.2,
+                                    ACCENT,
+                                );
+                            }
                         },
                     ) {
                         self.monitors = enumerate_monitors();
@@ -652,12 +1001,114 @@ impl RdpClientApp {
                     ui.add_space(16.0);
                 }
 
+                // Quiet update availability / installation banner (never shown if dismissed or offline)
+                match self.update_state.clone() {
+                    AppUpdateState::Available(rel)
+                        if self.update_dismissed_tag.as_deref() != Some(&rel.tag_name) =>
+                    {
+                        egui::Frame::new()
+                            .fill(CARD_BG)
+                            .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 10.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dot_r.center(), 4.0, ACCENT);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "RustRDP {} is available",
+                                            rel.tag_name
+                                        ))
+                                        .size(13.0)
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "(current v{})",
+                                            updater::CURRENT_VERSION
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Dismiss").clicked() {
+                                                self.update_dismissed_tag =
+                                                    Some(rel.tag_name.clone());
+                                            }
+                                            if ui.button("Details").clicked() {
+                                                self.nav = NavSection::Settings;
+                                                self.editor = None;
+                                            }
+                                            let install_btn = egui::Button::new(
+                                                RichText::new("Update & restart")
+                                                    .size(12.5)
+                                                    .color(ACCENT_TEXT),
+                                            )
+                                            .fill(ACCENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(4));
+                                            if ui.add(install_btn).clicked() {
+                                                self.start_update_install(ctx, rel);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(16.0);
+                    }
+                    AppUpdateState::Installing {
+                        release,
+                        downloaded,
+                        total,
+                        stage,
+                    } => {
+                        egui::Frame::new()
+                            .fill(CARD_BG)
+                            .stroke(Stroke::new(1.0, STROKE_CONTROL))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Updating to {} — {}",
+                                            release.tag_name, stage
+                                        ))
+                                        .size(13.0)
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    if let Some(tot) = total {
+                                        if tot > 0 {
+                                            let frac = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
+                                            ui.add_space(8.0);
+                                            ui.add_sized(
+                                                [160.0, 12.0],
+                                                egui::ProgressBar::new(frac).desired_height(6.0),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(16.0);
+                    }
+                    _ => {}
+                }
+
                 if self.editor.is_some() {
-                    self.render_pc_editor(ui);
+                    self.render_pc_editor(ctx, ui);
                 } else {
                     match self.nav {
                         NavSection::Devices | NavSection::Favorites => {
                             self.render_devices_gallery(ctx, ui);
+                        }
+                        NavSection::Passwords => {
+                            self.render_passwords_page(ui);
                         }
                         NavSection::Settings => {
                             self.render_settings_page(ctx, ui);
@@ -667,6 +1118,7 @@ impl RdpClientApp {
             });
 
         self.render_connect_password_modal(ctx);
+        self.render_credential_editor_modal(ctx);
     }
 
     fn render_devices_gallery(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -914,12 +1366,14 @@ impl RdpClientApp {
 
         enum CardAction {
             Connect(PcProfile),
+            ConnectPrompt(PcProfile),
             FocusSession(String),
             DisconnectSession(String),
             ToggleFavorite(String),
             Edit(PcProfile),
             Duplicate(PcProfile),
             ExportRdp(PcProfile),
+            ForgetPassword(String),
             Delete(String),
         }
         let mut action: Option<CardAction> = None;
@@ -1106,6 +1560,11 @@ impl RdpClientApp {
                                     } else if ui.button("Connect").clicked() {
                                         action = Some(CardAction::Connect(pc.clone()));
                                     }
+                                    if pc.has_stored_secret || pc.credential_id.is_some() {
+                                        if ui.button("Connect with prompt").clicked() {
+                                            action = Some(CardAction::ConnectPrompt(pc.clone()));
+                                        }
+                                    }
                                     if ui.button("Edit").clicked() {
                                         action = Some(CardAction::Edit(pc.clone()));
                                     }
@@ -1122,6 +1581,11 @@ impl RdpClientApp {
                                     };
                                     if ui.button(fav_lbl).clicked() {
                                         action = Some(CardAction::ToggleFavorite(pc.id.clone()));
+                                    }
+                                    if pc.has_stored_secret {
+                                        if ui.button("Forget saved password").clicked() {
+                                            action = Some(CardAction::ForgetPassword(pc.id.clone()));
+                                        }
                                     }
                                     ui.separator();
                                     if ui
@@ -1214,15 +1678,10 @@ impl RdpClientApp {
         if let Some(act) = action {
             match act {
                 CardAction::Connect(pc) => {
-                    let username = pc.username.clone();
-                    self.connect_prompt = Some(ConnectPrompt {
-                        profile: pc,
-                        username,
-                        password: String::new(),
-                        show_password: false,
-                        focused_once: false,
-                        validation_error: None,
-                    });
+                    self.initiate_connect(ctx, pc, false);
+                }
+                CardAction::ConnectPrompt(pc) => {
+                    self.initiate_connect(ctx, pc, true);
                 }
                 CardAction::FocusSession(profile_id) => {
                     if let Some(s) = self
@@ -1267,6 +1726,7 @@ impl RdpClientApp {
                 CardAction::Duplicate(mut pc) => {
                     let fresh = PcProfile::new_default();
                     pc.id = fresh.id;
+                    pc.has_stored_secret = false;
                     if !pc.name.is_empty() {
                         pc.name = format!("{} (Copy)", pc.name);
                     }
@@ -1276,7 +1736,18 @@ impl RdpClientApp {
                 CardAction::ExportRdp(pc) => {
                     self.export_profile_to_rdp(&pc);
                 }
+                CardAction::ForgetPassword(id) => {
+                    if let Err(err) = credentials::delete_profile_secret(&id) {
+                        self.banner_error = Some(err);
+                    } else if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
+                        p.has_stored_secret = false;
+                        storage::save_profiles(&self.store);
+                        self.banner_notice =
+                            Some("Removed saved password from Windows Credential Manager.".to_owned());
+                    }
+                }
                 CardAction::Delete(id) => {
+                    let _ = credentials::delete_profile_secret(&id);
                     self.store.profiles.retain(|p| p.id != id);
                     storage::save_profiles(&self.store);
                 }
@@ -1284,8 +1755,9 @@ impl RdpClientApp {
         }
     }
 
-    fn render_pc_editor(&mut self, ui: &mut egui::Ui) {
+    fn render_pc_editor(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let monitors = self.monitors.clone();
+        let store_creds = self.store.credentials.clone();
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -1410,37 +1882,154 @@ impl RdpClientApp {
                         });
 
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Username")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
+                        ui.label(
+                            RichText::new("Credential source")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        let linked_cred = editor
+                            .profile
+                            .credential_id
+                            .as_ref()
+                            .and_then(|cid| store_creds.iter().find(|c| &c.id == cid))
+                            .cloned();
+                        let selected_cred_text = linked_cred
+                            .as_ref()
+                            .map(|c| format!("{} ({})", c.label, c.display_account()))
+                            .unwrap_or_else(|| "PC credentials (manual / per-PC)".to_owned());
+                        egui::ComboBox::from_id_salt("editor_credential_source")
+                            .width(480.0)
+                            .selected_text(selected_cred_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut editor.profile.credential_id,
+                                    None,
+                                    "PC credentials (manual / per-PC)",
                                 );
-                                ui.add_space(4.0);
-                                ui.add_sized(
-                                    [234.0, 32.0],
-                                    egui::TextEdit::singleline(&mut editor.profile.username)
-                                        .hint_text("Administrator")
-                                        .margin(egui::vec2(10.0, 6.0)),
-                                );
+                                for cred in &store_creds {
+                                    ui.selectable_value(
+                                        &mut editor.profile.credential_id,
+                                        Some(cred.id.clone()),
+                                        format!("{} ({})", cred.label, cred.display_account()),
+                                    );
+                                }
                             });
+
+                        if let Some(ref cred) = linked_cred {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Uses Password Store account '{}' from Windows Credential Manager.",
+                                    cred.display_account()
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                        } else {
+                            if editor.profile.credential_id.is_some() {
+                                editor.profile.credential_id = None;
+                            }
                             ui.add_space(12.0);
-                            ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Username")
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        [234.0, 32.0],
+                                        egui::TextEdit::singleline(&mut editor.profile.username)
+                                            .hint_text("Administrator")
+                                            .margin(egui::vec2(10.0, 6.0)),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Domain (optional)")
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        [234.0, 32.0],
+                                        egui::TextEdit::singleline(&mut editor.profile.domain)
+                                            .hint_text("Optional")
+                                            .margin(egui::vec2(10.0, 6.0)),
+                                    );
+                                });
+                            });
+
+                            if credentials::is_supported() {
+                                ui.add_space(12.0);
+                                if editor.has_existing_saved_password
+                                    && !editor.clear_saved_password
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Password stored securely in Windows Credential Manager",
+                                            )
+                                            .size(12.0)
+                                            .color(LIVE_GREEN),
+                                        );
+                                        if ui.button("Forget password").clicked() {
+                                            editor.clear_saved_password = true;
+                                            editor.save_password_checked = false;
+                                            credentials::zeroize_string(&mut editor.password_input);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+
                                 ui.label(
-                                    RichText::new("Domain (optional)")
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
+                                    RichText::new(if editor.has_existing_saved_password
+                                        && !editor.clear_saved_password
+                                    {
+                                        "Replace password (optional)"
+                                    } else {
+                                        "Password (optional)"
+                                    })
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
                                 );
                                 ui.add_space(4.0);
-                                ui.add_sized(
-                                    [234.0, 32.0],
-                                    egui::TextEdit::singleline(&mut editor.profile.domain)
-                                        .hint_text("Optional")
-                                        .margin(egui::vec2(10.0, 6.0)),
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [408.0, 32.0],
+                                        egui::TextEdit::singleline(&mut editor.password_input)
+                                            .password(!editor.show_password)
+                                            .hint_text(if editor.has_existing_saved_password
+                                                && !editor.clear_saved_password
+                                            {
+                                                "Leave blank to keep existing saved password"
+                                            } else {
+                                                "Leave blank to prompt at connect"
+                                            })
+                                            .margin(egui::vec2(10.0, 6.0)),
+                                    );
+                                    let lbl = if editor.show_password { "Hide" } else { "Show" };
+                                    if ui
+                                        .add_sized([64.0, 32.0], egui::Button::new(lbl))
+                                        .clicked()
+                                    {
+                                        editor.show_password = !editor.show_password;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.checkbox(
+                                    &mut editor.save_password_checked,
+                                    "Save password in Windows Credential Manager",
                                 );
-                            });
-                        });
+                                if !editor.password_input.is_empty() {
+                                    editor.save_password_checked = true;
+                                    editor.clear_saved_password = false;
+                                }
+                            }
+                        }
 
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -1890,7 +2479,44 @@ impl RdpClientApp {
             });
         });
 
-        if let Some(p) = save_only.or_else(|| save_and_connect.clone()) {
+        if let Some(mut p) = save_only.or_else(|| save_and_connect.clone()) {
+            let mut cred_op_error: Option<String> = None;
+            let mut transient_secret: Option<String> = None;
+
+            if let Some(ref editor_state) = self.editor {
+                if p.credential_id.is_some() {
+                    let _ = credentials::delete_profile_secret(&p.id);
+                    p.has_stored_secret = false;
+                } else if editor_state.clear_saved_password {
+                    if let Err(err) = credentials::delete_profile_secret(&p.id) {
+                        cred_op_error = Some(err);
+                    } else {
+                        p.has_stored_secret = false;
+                    }
+                } else if !editor_state.password_input.is_empty() {
+                    if editor_state.save_password_checked {
+                        if let Err(err) = credentials::save_profile_secret(
+                            &p.id,
+                            &p.username,
+                            &editor_state.password_input,
+                        ) {
+                            cred_op_error = Some(err);
+                        } else {
+                            p.has_stored_secret = true;
+                        }
+                    } else {
+                        transient_secret = Some(editor_state.password_input.clone());
+                    }
+                }
+            }
+
+            if let Some(err) = cred_op_error {
+                if let Some(editor_state) = self.editor.as_mut() {
+                    editor_state.validation_error = Some(err);
+                }
+                return;
+            }
+
             if let Some(existing) = self.store.profiles.iter_mut().find(|e| e.id == p.id) {
                 *existing = p.clone();
             } else {
@@ -1899,19 +2525,435 @@ impl RdpClientApp {
             storage::save_profiles(&self.store);
             self.editor = None;
 
-            if let Some(pc) = save_and_connect {
-                let username = pc.username.clone();
-                self.connect_prompt = Some(ConnectPrompt {
-                    profile: pc,
-                    username,
-                    password: String::new(),
-                    show_password: false,
-                    focused_once: false,
-                    validation_error: None,
-                });
+            if save_and_connect.is_some() {
+                if let Some(secret) = transient_secret {
+                    self.launch_session_window(ctx, p, secret);
+                } else {
+                    self.initiate_connect(ctx, p, false);
+                }
+            } else if let Some(mut s) = transient_secret {
+                credentials::zeroize_string(&mut s);
             }
         } else if close_editor {
             self.editor = None;
+        }
+    }
+
+    fn render_passwords_page(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(680.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Password store")
+                    .size(28.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add_btn = egui::Button::new(
+                    RichText::new("Add credential")
+                        .size(13.0)
+                        .color(ACCENT_TEXT),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(egui::vec2(124.0, 32.0));
+                if ui.add(add_btn).clicked() {
+                    self.credential_editor = Some(CredentialEditorState {
+                        editing_id: None,
+                        label: String::new(),
+                        username: String::new(),
+                        domain: String::new(),
+                        password: String::new(),
+                        show_password: false,
+                        validation_error: None,
+                    });
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Passwords are encrypted by Windows Credential Manager and never written to profiles.json.",
+            )
+            .size(12.5)
+            .color(TEXT_SECONDARY),
+        );
+        ui.add_space(16.0);
+
+        if !credentials::is_supported() {
+            egui::Frame::new()
+                .fill(ERR_BG)
+                .stroke(Stroke::new(1.0, ERR_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Windows Credential Manager is unavailable on this platform. Password storage is disabled.",
+                        )
+                        .size(12.5)
+                        .color(ERR_TEXT),
+                    );
+                });
+            ui.add_space(12.0);
+        }
+
+        let mut edit_target: Option<SavedCredentialMeta> = None;
+        let mut delete_cred_id: Option<String> = None;
+        let mut forget_pc_id: Option<String> = None;
+
+        draw_fluent_card(ui, "Saved credentials", |ui| {
+            if self.store.credentials.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No reusable credentials saved yet. Add one here to sign in across multiple PCs without retyping passwords.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                );
+            } else {
+                for (idx, cred) in self.store.credentials.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(8.0);
+                    }
+                    let used_count = self
+                        .store
+                        .profiles
+                        .iter()
+                        .filter(|p| p.credential_id.as_deref() == Some(cred.id.as_str()))
+                        .count();
+                    egui::Frame::new()
+                        .fill(CONTROL_BG)
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&cred.label)
+                                            .size(13.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(2.0);
+                                    let vault_ok = credentials::has_vault_secret(&cred.id);
+                                    let acct_line = if vault_ok {
+                                        format!(
+                                            "{}  •  Stored in vault  •  Used by {} PC(s)",
+                                            cred.display_account(),
+                                            used_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}  •  Secret missing in vault  •  Used by {} PC(s)",
+                                            cred.display_account(),
+                                            used_count
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(acct_line)
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(if vault_ok {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                ERR_TEXT
+                                            }),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(RichText::new("Delete").color(ERR_TEXT))
+                                            .clicked()
+                                        {
+                                            delete_cred_id = Some(cred.id.clone());
+                                        }
+                                        if ui.button("Edit").clicked() {
+                                            edit_target = Some(cred.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        let per_pc: Vec<PcProfile> = self
+            .store
+            .profiles
+            .iter()
+            .filter(|p| p.has_stored_secret && p.credential_id.is_none())
+            .cloned()
+            .collect();
+        draw_fluent_card(ui, "Per-PC saved passwords", |ui| {
+            if per_pc.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No PC-specific passwords stored. Choose \"Remember password\" when connecting to save one.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                );
+            } else {
+                for (idx, pc) in per_pc.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(8.0);
+                    }
+                    egui::Frame::new()
+                        .fill(CONTROL_BG)
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(pc.display_title())
+                                            .size(13.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(2.0);
+                                    let acct = if pc.domain.trim().is_empty() {
+                                        pc.username.clone()
+                                    } else {
+                                        format!("{}\\{}", pc.domain.trim(), pc.username)
+                                    };
+                                    let vault_ok = credentials::has_profile_secret(&pc.id);
+                                    let detail = if vault_ok {
+                                        format!("{}:{}  •  {}  •  Stored in vault", pc.host, pc.port, acct)
+                                    } else {
+                                        format!(
+                                            "{}:{}  •  {}  •  Secret missing in vault",
+                                            pc.host, pc.port, acct
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(detail)
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(if vault_ok {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                ERR_TEXT
+                                            }),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(RichText::new("Forget").color(ERR_TEXT))
+                                            .clicked()
+                                        {
+                                            forget_pc_id = Some(pc.id.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        });
+
+        if let Some(cred) = edit_target {
+            self.credential_editor = Some(CredentialEditorState {
+                editing_id: Some(cred.id),
+                label: cred.label,
+                username: cred.username,
+                domain: cred.domain,
+                password: String::new(),
+                show_password: false,
+                validation_error: None,
+            });
+        }
+        if let Some(id) = delete_cred_id {
+            if let Err(err) = credentials::delete_vault_secret(&id) {
+                self.banner_error = Some(err);
+            } else {
+                self.store.credentials.retain(|c| c.id != id);
+                for p in &mut self.store.profiles {
+                    if p.credential_id.as_deref() == Some(id.as_str()) {
+                        p.credential_id = None;
+                    }
+                }
+                storage::save_profiles(&self.store);
+            }
+        }
+        if let Some(pc_id) = forget_pc_id {
+            if let Err(err) = credentials::delete_profile_secret(&pc_id) {
+                self.banner_error = Some(err);
+            } else if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == pc_id) {
+                p.has_stored_secret = false;
+                storage::save_profiles(&self.store);
+            }
+        }
+    }
+
+    fn render_credential_editor_modal(&mut self, ctx: &egui::Context) {
+        let mut save_entry: Option<(Option<String>, String, String, String, String)> = None;
+        let mut cancel = false;
+
+        if let Some(ce) = self.credential_editor.as_mut() {
+            let is_new = ce.editing_id.is_none();
+            egui::Window::new(if is_new {
+                "Add credential"
+            } else {
+                "Edit credential"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .auto_sized()
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+
+                ui.label(RichText::new("Label").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut ce.label).hint_text("e.g. Work Admin"),
+                );
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Username").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut ce.username).hint_text("Administrator"),
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Domain (optional)")
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.add_sized(
+                    [380.0, 30.0],
+                    egui::TextEdit::singleline(&mut ce.domain).hint_text("CORP"),
+                );
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Password").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [308.0, 30.0],
+                        egui::TextEdit::singleline(&mut ce.password)
+                            .password(!ce.show_password)
+                            .hint_text(if is_new {
+                                "Enter password"
+                            } else {
+                                "Leave blank to keep existing password"
+                            }),
+                    );
+                    let lbl = if ce.show_password { "Hide" } else { "Show" };
+                    if ui.add_sized([64.0, 30.0], egui::Button::new(lbl)).clicked() {
+                        ce.show_password = !ce.show_password;
+                    }
+                });
+
+                if let Some(ref err) = ce.validation_error {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(12.0).color(ERR_TEXT)).wrap(),
+                    );
+                }
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let save_btn =
+                        egui::Button::new(RichText::new("Save").size(13.5).color(ACCENT_TEXT))
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(egui::vec2(104.0, 34.0));
+                    if ui.add(save_btn).clicked() {
+                        let label = ce.label.trim().to_owned();
+                        let username = ce.username.trim().to_owned();
+                        let domain = ce.domain.trim().to_owned();
+                        if label.is_empty() {
+                            ce.validation_error = Some("Label must not be empty.".to_owned());
+                        } else if username.is_empty() {
+                            ce.validation_error = Some("Username must not be empty.".to_owned());
+                        } else if is_new && ce.password.is_empty() {
+                            ce.validation_error = Some("Password must not be empty.".to_owned());
+                        } else {
+                            ce.validation_error = None;
+                            save_entry = Some((
+                                ce.editing_id.clone(),
+                                label,
+                                username,
+                                domain,
+                                ce.password.clone(),
+                            ));
+                        }
+                    }
+                    if ui
+                        .add_sized([84.0, 34.0], egui::Button::new("Cancel"))
+                        .clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        }
+
+        if let Some((editing_id, label, username, domain, mut password)) = save_entry {
+            if let Some(existing_id) = editing_id {
+                let write_res = if password.is_empty() {
+                    Ok(())
+                } else {
+                    credentials::save_vault_secret(&existing_id, &username, &password)
+                };
+                credentials::zeroize_string(&mut password);
+                match write_res {
+                    Ok(()) => {
+                        if let Some(meta) = self
+                            .store
+                            .credentials
+                            .iter_mut()
+                            .find(|c| c.id == existing_id)
+                        {
+                            meta.label = label;
+                            meta.username = username;
+                            meta.domain = domain;
+                            meta.touch_updated_at();
+                        }
+                        storage::save_profiles(&self.store);
+                        self.credential_editor = None;
+                    }
+                    Err(err) => {
+                        if let Some(ce) = self.credential_editor.as_mut() {
+                            ce.validation_error = Some(err);
+                        }
+                    }
+                }
+            } else {
+                let meta = SavedCredentialMeta::new(label, username.clone(), domain);
+                let write_res = credentials::save_vault_secret(&meta.id, &username, &password);
+                credentials::zeroize_string(&mut password);
+                match write_res {
+                    Ok(()) => {
+                        self.store.credentials.push(meta);
+                        storage::save_profiles(&self.store);
+                        self.credential_editor = None;
+                    }
+                    Err(err) => {
+                        if let Some(ce) = self.credential_editor.as_mut() {
+                            ce.validation_error = Some(err);
+                        }
+                    }
+                }
+            }
+        } else if cancel {
+            self.credential_editor = None;
         }
     }
 
@@ -1924,6 +2966,164 @@ impl RdpClientApp {
                 .color(TEXT_PRIMARY),
         );
         ui.add_space(16.0);
+
+        draw_fluent_card(ui, "Updates", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Installed version")
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                        .font(FontId::new(12.5, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "github.com/{}/{}",
+                        updater::GITHUB_REPO_OWNER,
+                        updater::GITHUB_REPO_NAME
+                    ))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+                );
+            });
+            ui.add_space(8.0);
+
+            let prev_auto = self.store.auto_check_updates;
+            ui.checkbox(
+                &mut self.store.auto_check_updates,
+                "Automatically check GitHub Releases on launch",
+            );
+            if self.store.auto_check_updates != prev_auto {
+                storage::save_profiles(&self.store);
+            }
+            ui.add_space(10.0);
+
+            match self.update_state.clone() {
+                AppUpdateState::Idle => {
+                    if ui.button("Check for updates").clicked() {
+                        self.start_update_check(ctx, false);
+                    }
+                }
+                AppUpdateState::Checking { .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Checking GitHub Releases...")
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                }
+                AppUpdateState::UpToDate { checked_version } => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Up to date (latest is {checked_version})"))
+                                .size(12.5)
+                                .color(LIVE_GREEN),
+                        );
+                        ui.add_space(10.0);
+                        if ui.button("Check again").clicked() {
+                            self.start_update_check(ctx, false);
+                        }
+                    });
+                }
+                AppUpdateState::Available(rel) => {
+                    ui.horizontal(|ui| {
+                        let mb = rel.asset_size as f64 / 1_048_576.0;
+                        ui.label(
+                            RichText::new(format!(
+                                "Update ready: {} ({:.1} MB, SHA-256 verified)",
+                                rel.tag_name, mb
+                            ))
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Check again").clicked() {
+                                self.start_update_check(ctx, false);
+                            }
+                            let install_btn = egui::Button::new(
+                                RichText::new(format!("Download & install {}", rel.tag_name))
+                                    .size(12.5)
+                                    .color(ACCENT_TEXT),
+                            )
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(4));
+                            if ui.add(install_btn).clicked() {
+                                self.start_update_install(ctx, rel.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.hyperlink_to(
+                        RichText::new("View release on GitHub")
+                            .size(12.0)
+                            .color(ACCENT),
+                        &rel.html_url,
+                    );
+                    if !rel.release_notes.trim().is_empty() {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(CONTROL_BG)
+                            .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(120.0)
+                                    .id_salt("update_notes_scroll")
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(rel.release_notes.trim())
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                    }
+                }
+                AppUpdateState::Installing {
+                    release,
+                    downloaded,
+                    total,
+                    stage,
+                } => {
+                    ui.label(
+                        RichText::new(format!("Installing {} — {}", release.tag_name, stage))
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    if let Some(tot) = total {
+                        if tot > 0 {
+                            ui.add_space(6.0);
+                            let frac = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                        }
+                    }
+                }
+                AppUpdateState::Error(err) => {
+                    ui.add(
+                        egui::Label::new(RichText::new(&err).size(12.5).color(ERR_TEXT)).wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("Retry check").clicked() {
+                        self.start_update_check(ctx, false);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(12.0);
 
         draw_fluent_card(ui, "Graphics renderer", |ui| {
             // Active backend readout
@@ -2192,7 +3392,7 @@ impl RdpClientApp {
     }
 
     fn render_connect_password_modal(&mut self, ctx: &egui::Context) {
-        let mut do_connect: Option<(PcProfile, String)> = None;
+        let mut do_connect: Option<(PcProfile, String, bool)> = None;
         let mut cancel = false;
 
         if let Some(prompt) = self.connect_prompt.as_mut() {
@@ -2252,6 +3452,14 @@ impl RdpClientApp {
                         }
                     });
 
+                    if credentials::is_supported() && prompt.profile.credential_id.is_none() {
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut prompt.remember_password,
+                            "Remember password securely (Windows Credential Manager)",
+                        );
+                    }
+
                     if let Some(ref val_err) = prompt.validation_error {
                         ui.add_space(8.0);
                         ui.add(
@@ -2278,7 +3486,11 @@ impl RdpClientApp {
                                 prompt.validation_error = None;
                                 let mut p = prompt.profile.clone();
                                 p.username = uname;
-                                do_connect = Some((p, prompt.password.clone()));
+                                do_connect = Some((
+                                    p,
+                                    prompt.password.clone(),
+                                    prompt.remember_password,
+                                ));
                             }
                         }
 
@@ -2293,7 +3505,24 @@ impl RdpClientApp {
                 });
         }
 
-        if let Some((profile, password)) = do_connect {
+        if let Some((mut profile, password, remember)) = do_connect {
+            if remember && !password.is_empty() && profile.credential_id.is_none() {
+                match credentials::save_profile_secret(&profile.id, &profile.username, &password) {
+                    Ok(()) => {
+                        profile.has_stored_secret = true;
+                        if let Some(stored) =
+                            self.store.profiles.iter_mut().find(|p| p.id == profile.id)
+                        {
+                            stored.has_stored_secret = true;
+                            stored.username = profile.username.clone();
+                            storage::save_profiles(&self.store);
+                        }
+                    }
+                    Err(err) => {
+                        self.banner_error = Some(err);
+                    }
+                }
+            }
             self.launch_session_window(ctx, profile, password);
         } else if cancel {
             self.connect_prompt = None;
@@ -2367,6 +3596,14 @@ impl RdpClientApp {
             configure_windows11_theme(ctx);
             self.theme_applied = true;
         }
+
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            if self.store.auto_check_updates {
+                self.start_update_check(ctx, true);
+            }
+        }
+        self.poll_updater(ctx);
 
         // Handle OS drag-and-drop of `.rdp` files onto the gallery window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2541,6 +3778,7 @@ impl RdpClientApp {
                         .map(|g| (g.profile_id.clone(), g.viewport_id))
                         .unwrap_or_else(|_| (String::new(), egui::ViewportId::ROOT));
                     let mut username_changed = false;
+                    let mut update_saved_secret = false;
                     let trusted_fp = if let Some(p) =
                         self.store.profiles.iter_mut().find(|p| p.id == profile_id)
                     {
@@ -2548,12 +3786,16 @@ impl RdpClientApp {
                             p.username = username.clone();
                             username_changed = true;
                         }
+                        update_saved_secret = p.has_stored_secret && p.credential_id.is_none();
                         p.trusted_cert_fingerprint.clone()
                     } else {
                         None
                     };
                     if username_changed {
                         storage::save_profiles(&self.store);
+                    }
+                    if update_saved_secret && !password.is_empty() {
+                        let _ = credentials::save_profile_secret(&profile_id, &username, &password);
                     }
                     let seq = self.next_session_seq;
                     self.next_session_seq += 1;
