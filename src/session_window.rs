@@ -2279,9 +2279,9 @@ impl ActiveSessionWindow {
                         pending.extend(self.translator.on_mouse_button(button, pressed));
                     }
                 }
-                egui::Event::MouseWheel { delta, .. } => {
+                egui::Event::MouseWheel { unit, delta, .. } => {
                     if wheel_active {
-                        pending.extend(self.translator.on_mouse_wheel(delta));
+                        pending.extend(self.translator.on_mouse_wheel(unit, delta));
                     }
                 }
                 // `egui-winit` intercepts Ctrl+C / Ctrl+V / Ctrl+X as Copy / Paste / Cut events
