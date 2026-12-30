@@ -67,18 +67,174 @@ struct RemoteDownloadState {
 enum PendingPasteKind {
     UnicodeText,
     AnsiText,
+    Dib(ClipboardFormatId),
+    Png,
     FileList,
+}
+
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+// CLIPRDR transports packed DIBs. CF_BITMAP is a process-local handle.
+fn remote_image_format(
+    formats: &[ClipboardFormat],
+) -> Option<(ClipboardFormatId, PendingPasteKind)> {
+    for id in [ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5] {
+        if formats.iter().any(|f| f.id() == id) {
+            return Some((id, PendingPasteKind::Dib(id)));
+        }
+    }
+    // Registered formats have different IDs on each machine.
+    formats.iter().find_map(|f| {
+        let name = f.name.as_ref()?.value();
+        (name.eq_ignore_ascii_case("PNG") || name.eq_ignore_ascii_case("image/png"))
+            .then_some((f.id(), PendingPasteKind::Png))
+    })
+}
+
+// Check the header and padded scanlines before replacing the local clipboard.
+fn valid_screenshot_dib(format: ClipboardFormatId, data: &[u8]) -> bool {
+    if !(40..=MAX_IMAGE_BYTES).contains(&data.len()) {
+        return false;
+    }
+    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let header = field(0) as usize;
+    let width = field(4) as i32;
+    let height = (field(8) as i32).unsigned_abs();
+    let planes = u16::from_le_bytes([data[12], data[13]]);
+    let bits = u16::from_le_bytes([data[14], data[15]]);
+    if !matches!(header, 40 | 108 | 124)
+        || (format == ClipboardFormatId::CF_DIBV5 && header != 124)
+        || width <= 0
+        || height == 0
+        || planes != 1
+        || !matches!(bits, 24 | 32)
+    {
+        return false;
+    }
+    let masks = match field(16) {
+        0 => 0, // BI_RGB
+        3 if bits == 32 => {
+            if header == 40 {
+                12
+            } else {
+                0
+            }
+        } // BI_BITFIELDS
+        _ => return false,
+    };
+    let offset = header as u64 + masks + 4 * u64::from(field(32));
+    let stride = (width as u64 * u64::from(bits)).div_ceil(32) * 4;
+    offset <= data.len() as u64 && stride <= (data.len() as u64 - offset) / u64::from(height)
+}
+
+// Make ordinary BGRX screenshots unambiguous to applications that interpret
+// the reserved fourth byte as alpha. Preserve formats with explicit alpha,
+// color profiles or nonstandard channel masks.
+fn opaque_screenshot_dib(format: ClipboardFormatId, data: &[u8]) -> Option<Vec<u8>> {
+    if !valid_screenshot_dib(format, data) || data[14] != 32 {
+        return None;
+    }
+    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let header = field(0) as usize;
+    if field(32) != 0 || (header >= 108 && field(52) != 0) || (header == 124 && field(116) != 0) {
+        return None;
+    }
+    let mut offset = header;
+    if field(16) == 3 {
+        if [field(40), field(44), field(48)] != [0xff0000, 0xff00, 0xff] {
+            return None;
+        }
+        if header == 40 {
+            offset += 12;
+        }
+    }
+    let width = field(4) as usize;
+    let height = (field(8) as i32).unsigned_abs() as usize;
+    let stride = (width * 3).next_multiple_of(4);
+    let mut dib = vec![0; 40 + stride * height];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..12].copy_from_slice(&data[4..12]);
+    dib[12] = 1;
+    dib[14] = 24;
+    dib[20..24].copy_from_slice(&((stride * height) as u32).to_le_bytes());
+    for (src, dst) in data[offset..]
+        .chunks_exact(width * 4)
+        .zip(dib[40..].chunks_exact_mut(stride))
+    {
+        for (pixel, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            out.copy_from_slice(&pixel[..3]);
+        }
+    }
+    Some(dib)
+}
+
+// PNG-only sources need a standard Windows bitmap for apps such as Paint.
+fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    if data.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(data)).ok()?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > (MAX_IMAGE_BYTES as u64 - 40) / 4 || decoder.total_bytes() > MAX_IMAGE_BYTES as u64
+    {
+        return None;
+    }
+    let rgba = image::DynamicImage::from_decoder(decoder)
+        .ok()?
+        .into_rgba8();
+    let stride = (width as usize * 3).next_multiple_of(4);
+    let size = stride * height as usize;
+    let mut dib = Vec::with_capacity(40 + size);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&width.to_le_bytes());
+    dib.extend_from_slice(&height.to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&24u16.to_le_bytes());
+    dib.resize(40, 0); // BITMAPINFOHEADER, BI_RGB
+    dib[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+    for row in rgba.rows().rev() {
+        let row_end = dib.len() + stride;
+        for pixel in row {
+            let [r, g, b, _] = pixel.0;
+            dib.extend_from_slice(&[b, g, r]);
+        }
+        dib.resize(row_end, 0);
+    }
+    Some(dib)
+}
+
+// Windows 11 Snipping Tool can send a screenshot as a virtual PNG file.
+// Offer pixels as well as the original file, without interpreting folders or batches.
+#[cfg(any(windows, test))]
+fn staged_png_dib(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    let [path] = paths else { return None };
+    if !path.extension()?.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    png_to_dib(&bytes)
 }
 
 /// Shared clipboard state bridging the local OS clipboard and an active RDP `CLIPRDR` channel.
 #[derive(Debug, Default)]
 pub struct ClipboardSharedState {
     local_utf16_nul: Mutex<Vec<u8>>,
+    local_dib: Mutex<Option<Vec<u8>>>,
     local_files: Mutex<Vec<LocalFileEntry>>,
     cached_upload_file: Mutex<Option<(u32, File)>>,
     last_seq: AtomicU32,
     channel_ready: AtomicBool,
-    pending_paste: Mutex<Option<PendingPasteKind>>,
+    pending_paste: Mutex<VecDeque<PendingPasteKind>>,
     remote_download: Mutex<Option<RemoteDownloadState>>,
 }
 
@@ -86,16 +242,17 @@ impl ClipboardSharedState {
     pub fn new() -> Self {
         Self {
             local_utf16_nul: Mutex::new(Vec::new()),
+            local_dib: Mutex::default(),
             local_files: Mutex::new(Vec::new()),
             cached_upload_file: Mutex::new(None),
             last_seq: AtomicU32::new(os_clipboard_sequence_number()),
             channel_ready: AtomicBool::new(false),
-            pending_paste: Mutex::new(None),
+            pending_paste: Mutex::default(),
             remote_download: Mutex::new(None),
         }
     }
 
-    /// Polls the OS clipboard sequence number; if the user copied new local files or text,
+    /// Polls the OS clipboard sequence number; if the user copied files, images or text,
     /// caches the payload and returns the `ClipboardFormat` list to announce to the remote PC.
     pub fn poll_local_clipboard_change(&self) -> Option<Vec<ClipboardFormat>> {
         if !self.channel_ready.load(Ordering::Acquire) {
@@ -111,6 +268,7 @@ impl ClipboardSharedState {
     }
 
     fn snapshot_local_clipboard(&self) -> Option<Vec<ClipboardFormat>> {
+        self.local_dib.lock().ok()?.take();
         // 1. Check for copied files/folders (`CF_HDROP`) first
         if let Some(paths) = read_os_clipboard_hdrop() {
             let entries = collect_local_file_entries(&paths);
@@ -128,7 +286,12 @@ impl ClipboardSharedState {
             }
         }
 
-        // 2. Otherwise check for copied Unicode text (`CF_UNICODETEXT`)
+        // Cache the advertised snapshot so delayed requests cannot read a later copy.
+        if let Some(dib) = read_os_clipboard_dib() {
+            return Some(self.cache_local_dib(dib));
+        }
+
+        // 3. Otherwise check for copied Unicode text (`CF_UNICODETEXT`)
         if let Some(utf16) = read_os_clipboard_utf16_nul() {
             if let Ok(mut t) = self.local_utf16_nul.lock() {
                 *t = utf16;
@@ -140,6 +303,22 @@ impl ClipboardSharedState {
         }
 
         None
+    }
+
+    fn cache_local_dib(&self, dib: Vec<u8>) -> Vec<ClipboardFormat> {
+        if let Ok(mut image) = self.local_dib.lock() {
+            *image = Some(dib);
+        }
+        if let Ok(mut text) = self.local_utf16_nul.lock() {
+            text.clear();
+        }
+        if let Ok(mut files) = self.local_files.lock() {
+            files.clear();
+        }
+        if let Ok(mut file) = self.cached_upload_file.lock() {
+            *file = None;
+        }
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_DIB)]
     }
 }
 
@@ -156,7 +335,7 @@ fn standard_text_formats() -> Vec<ClipboardFormat> {
 }
 
 /// Pure-Rust `CliprdrBackend` supporting bidirectional text (`CF_UNICODETEXT`/`CF_TEXT`)
-/// and file/folder (`FileGroupDescriptorW` + `FileContentsRequest`/`Response` + `CF_HDROP`) sync.
+/// and screenshots, plus file/folder (`FileGroupDescriptorW` + `FileContentsRequest`/`Response` + `CF_HDROP`) sync.
 #[derive(Debug)]
 struct DirectCliprdrBackend {
     tx: mpsc::UnboundedSender<ClipAction>,
@@ -166,6 +345,24 @@ struct DirectCliprdrBackend {
 impl_as_any!(DirectCliprdrBackend);
 
 impl DirectCliprdrBackend {
+    fn write_remote_image(&self, format: ClipboardFormatId, data: &[u8]) {
+        let opaque = opaque_screenshot_dib(format, data);
+        let (format, data) = match opaque.as_deref() {
+            Some(bytes) => (ClipboardFormatId::CF_DIB, bytes),
+            None => (format, data),
+        };
+        if write_os_clipboard_raw(format.value(), data) {
+            if let Ok(mut cached) = self.state.local_dib.lock() {
+                cached.take();
+            }
+            self.state
+                .last_seq
+                .store(os_clipboard_sequence_number(), Ordering::Release);
+        } else {
+            warn!("failed to write remote image to the local clipboard");
+        }
+    }
+
     fn pump_next_remote_download(&self) {
         let mut guard = match self.state.remote_download.lock() {
             Ok(g) => g,
@@ -239,7 +436,7 @@ impl CliprdrBackend for DirectCliprdrBackend {
 
     fn on_ready(&mut self) {
         self.state.channel_ready.store(true, Ordering::Release);
-        info!("CLIPRDR clipboard redirection is ready (text + file sync active)");
+        info!("CLIPRDR clipboard redirection is ready (text, images and files)");
     }
 
     fn on_request_format_list(&mut self) {
@@ -254,21 +451,16 @@ impl CliprdrBackend for DirectCliprdrBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        // 1. Prefer FileGroupDescriptorW if remote copied files/folders
-        if let Some(file_fmt) = available_formats.iter().find(|f| {
+        // A snip can advertise both image data and a virtual file.
+        let chosen = if let Some(image) = remote_image_format(available_formats) {
+            Some(image)
+        } else if let Some(file_fmt) = available_formats.iter().find(|f| {
             f.name
                 .as_ref()
                 .is_some_and(|n| n.value().eq_ignore_ascii_case(FILE_GROUP_DESCRIPTOR_W_NAME))
         }) {
-            if let Ok(mut p) = self.state.pending_paste.lock() {
-                *p = Some(PendingPasteKind::FileList);
-            }
-            let _ = self.tx.send(ClipAction::InitiatePaste(file_fmt.id()));
-            return;
-        }
-
-        // 2. Otherwise prefer CF_UNICODETEXT (13), falling back to CF_TEXT (1)
-        let chosen = if available_formats
+            Some((file_fmt.id(), PendingPasteKind::FileList))
+        } else if available_formats
             .iter()
             .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT)
         {
@@ -287,13 +479,25 @@ impl CliprdrBackend for DirectCliprdrBackend {
 
         if let Some((fmt_id, kind)) = chosen {
             if let Ok(mut p) = self.state.pending_paste.lock() {
-                *p = Some(kind);
+                p.push_back(kind);
             }
             let _ = self.tx.send(ClipAction::InitiatePaste(fmt_id));
         }
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        if request.format == ClipboardFormatId::CF_DIB {
+            let response = self
+                .state
+                .local_dib
+                .lock()
+                .ok()
+                .and_then(|image| image.clone())
+                .map(FormatDataResponse::new_data)
+                .unwrap_or_else(FormatDataResponse::new_error);
+            let _ = self.tx.send(ClipAction::FormatData(response));
+            return;
+        }
         if request.format == ClipboardFormatId::new(FILE_GROUP_DESCRIPTOR_W_ID) {
             let descriptors: Vec<FileDescriptor> = self
                 .state
@@ -359,21 +563,35 @@ impl CliprdrBackend for DirectCliprdrBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let owned = response.into_owned();
-        if owned.is_error() {
+        // Responses have no format ID. Consume them in request order and ignore
+        // obsolete copies if a newer clipboard offer is already pending.
+        let Some(kind) = self.state.pending_paste.lock().ok().and_then(|mut queue| {
+            let kind = queue.pop_front()?;
+            queue.is_empty().then_some(kind)
+        }) else {
+            return;
+        };
+        if response.is_error() {
             return;
         }
-        let kind = self
-            .state
-            .pending_paste
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .unwrap_or(PendingPasteKind::UnicodeText);
 
         match kind {
+            PendingPasteKind::Dib(format) => {
+                if valid_screenshot_dib(format, response.data()) {
+                    self.write_remote_image(format, response.data());
+                } else {
+                    warn!("invalid or oversized remote clipboard bitmap");
+                }
+            }
+            PendingPasteKind::Png => {
+                if let Some(dib) = png_to_dib(response.data()) {
+                    self.write_remote_image(ClipboardFormatId::CF_DIB, &dib);
+                } else {
+                    warn!("invalid or oversized remote clipboard PNG");
+                }
+            }
             PendingPasteKind::UnicodeText => {
-                let utf16_nul = ensure_utf16_nul(owned.data());
+                let utf16_nul = ensure_utf16_nul(response.data());
                 if write_os_clipboard_utf16_nul(&utf16_nul) {
                     let new_seq = os_clipboard_sequence_number();
                     self.state.last_seq.store(new_seq, Ordering::Release);
@@ -383,7 +601,7 @@ impl CliprdrBackend for DirectCliprdrBackend {
                 }
             }
             PendingPasteKind::AnsiText => {
-                let s = String::from_utf8_lossy(owned.data());
+                let s = String::from_utf8_lossy(response.data());
                 let utf16_nul = encode_utf16_nul(s.trim_end_matches('\0'));
                 if write_os_clipboard_utf16_nul(&utf16_nul) {
                     let new_seq = os_clipboard_sequence_number();
@@ -394,7 +612,7 @@ impl CliprdrBackend for DirectCliprdrBackend {
                 }
             }
             PendingPasteKind::FileList => {
-                let packed: PackedFileList = match decode(owned.data()) {
+                let packed: PackedFileList = match decode(response.data()) {
                     Ok(p) => p,
                     Err(err) => {
                         warn!(error = %err, "failed to decode remote FileGroupDescriptorW");
@@ -867,28 +1085,28 @@ fn open_clipboard_with_retry() -> bool {
 }
 
 #[cfg(windows)]
-fn read_os_clipboard_hdrop() -> Option<Vec<PathBuf>> {
+fn read_clipboard_memory<T>(format: u32, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    const CF_HDROP: u32 = 15;
-
+    // SAFETY: Only used for HGLOBAL formats. The borrowed bytes stay locked
+    // until the callback has finished reading them.
     unsafe {
-        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+        if format == 0 || IsClipboardFormatAvailable(format) == 0 {
             return None;
         }
         if !open_clipboard_with_retry() {
             return None;
         }
         let result = (|| {
-            let handle = GetClipboardData(CF_HDROP);
+            let handle = GetClipboardData(format);
             if handle.is_null() {
                 return None;
             }
             let size = GlobalSize(handle);
-            if size < 20 {
+            if size == 0 || size > isize::MAX as usize {
                 return None;
             }
             let ptr = GlobalLock(handle) as *const u8;
@@ -896,17 +1114,45 @@ fn read_os_clipboard_hdrop() -> Option<Vec<PathBuf>> {
                 return None;
             }
             let slice = std::slice::from_raw_parts(ptr, size);
-            let paths = decode_dropfiles(slice);
+            let result = read(slice);
             GlobalUnlock(handle);
-            if paths.is_empty() {
-                None
-            } else {
-                Some(paths)
-            }
+            result
         })();
         CloseClipboard();
         result
     }
+}
+
+#[cfg(windows)]
+fn read_os_clipboard_dib() -> Option<Vec<u8>> {
+    // Windows can synthesize CF_DIB from CF_BITMAP and CF_DIBV5.
+    let id = ClipboardFormatId::CF_DIB;
+    if let Some(dib) = read_clipboard_memory(id.value(), |bytes| {
+        valid_screenshot_dib(id, bytes).then(|| bytes.to_vec())
+    }) {
+        return Some(dib);
+    }
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    // SAFETY: The format name is a static NUL-terminated wide string.
+    let png = unsafe { RegisterClipboardFormatW(windows_sys::w!("PNG")) };
+    let bytes = read_clipboard_memory(png, |bytes| {
+        (bytes.len() <= MAX_IMAGE_BYTES).then(|| bytes.to_vec())
+    })?;
+    png_to_dib(&bytes)
+}
+
+#[cfg(not(windows))]
+fn read_os_clipboard_dib() -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(windows)]
+fn read_os_clipboard_hdrop() -> Option<Vec<PathBuf>> {
+    const CF_HDROP: u32 = 15;
+    read_clipboard_memory(CF_HDROP, |bytes| {
+        let paths = decode_dropfiles(bytes);
+        (!paths.is_empty()).then_some(paths)
+    })
 }
 
 #[cfg(not(windows))]
@@ -917,7 +1163,14 @@ fn read_os_clipboard_hdrop() -> Option<Vec<PathBuf>> {
 #[cfg(windows)]
 fn write_os_clipboard_hdrop(paths: &[PathBuf]) -> bool {
     let payload = encode_dropfiles_wide(paths);
-    write_os_clipboard_raw(15, &payload) // CF_HDROP = 15
+    let drop_format = ClipboardFormatId::CF_HDROP.value();
+    if let Some(dib) = staged_png_dib(paths) {
+        return write_os_clipboard_formats(&[
+            (ClipboardFormatId::CF_DIB.value(), &dib),
+            (drop_format, &payload),
+        ]);
+    }
+    write_os_clipboard_raw(drop_format, &payload)
 }
 
 #[cfg(not(windows))]
@@ -927,49 +1180,16 @@ fn write_os_clipboard_hdrop(_paths: &[PathBuf]) -> bool {
 
 #[cfg(windows)]
 fn read_os_clipboard_utf16_nul() -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    const CF_UNICODETEXT: u32 = 13;
-
-    unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+    read_clipboard_memory(ClipboardFormatId::CF_UNICODETEXT.value(), |bytes| {
+        if bytes.len() < 2 {
             return None;
         }
-        if !open_clipboard_with_retry() {
-            return None;
-        }
-        let result = (|| {
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if handle.is_null() {
-                return None;
-            }
-            let size = GlobalSize(handle);
-            if size < 2 {
-                return None;
-            }
-            let ptr = GlobalLock(handle) as *const u8;
-            if ptr.is_null() {
-                return None;
-            }
-            let slice = std::slice::from_raw_parts(ptr, size);
-            let mut end = 0;
-            while end + 1 < slice.len() {
-                if slice[end] == 0 && slice[end + 1] == 0 {
-                    end += 2;
-                    break;
-                }
-                end += 2;
-            }
-            let data = ensure_utf16_nul(&slice[..end]);
-            GlobalUnlock(handle);
-            Some(data)
-        })();
-        CloseClipboard();
-        result
-    }
+        let end = bytes
+            .chunks_exact(2)
+            .position(|pair| pair == [0, 0])
+            .map_or(bytes.len() & !1, |index| (index + 1) * 2);
+        Some(ensure_utf16_nul(&bytes[..end]))
+    })
 }
 
 #[cfg(not(windows))]
@@ -990,45 +1210,110 @@ fn write_os_clipboard_utf16_nul(_utf16_nul: &[u8]) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+fn write_os_clipboard_raw(_format: u32, _data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn native_screenshot_bitmap(data: &[u8]) -> windows_sys::Win32::Graphics::Gdi::HBITMAP {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateDIBitmap, GetDC, ReleaseDC, BITMAPINFO, CBM_INIT, DIB_RGB_COLORS,
+    };
+    // Only hand GDI a fixed-size RGB header and rows whose bounds we checked.
+    if !valid_screenshot_dib(ClipboardFormatId::CF_DIB, data)
+        || data[0] != 40
+        || data[14] != 24
+        || data[16] != 0
+        || data[32..36] != [0; 4]
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: BITMAPINFO is a plain C structure. CreateDIBitmap copies the
+    // padded rows synchronously and the caller owns the resulting HBITMAP.
+    unsafe {
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = 40;
+        info.bmiHeader.biWidth = i32::from_le_bytes(data[4..8].try_into().unwrap());
+        info.bmiHeader.biHeight = i32::from_le_bytes(data[8..12].try_into().unwrap());
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 24;
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return std::ptr::null_mut();
+        }
+        let bitmap = CreateDIBitmap(
+            dc,
+            &info.bmiHeader,
+            CBM_INIT as u32,
+            data[40..].as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(std::ptr::null_mut(), dc);
+        bitmap
+    }
+}
+
 #[cfg(windows)]
 fn write_os_clipboard_raw(format: u32, data: &[u8]) -> bool {
+    write_os_clipboard_formats(&[(format, data)])
+}
+
+#[cfg(windows)]
+fn write_os_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
 
-    if data.is_empty() {
+    if formats.is_empty() || formats.iter().any(|(_, data)| data.is_empty()) {
         return false;
     }
 
     // SAFETY: Standard Win32 clipboard write; on SetClipboardData success Windows owns `hmem`.
     unsafe {
         if !open_clipboard_with_retry() {
-            warn!(format, "could not open Windows clipboard to write remote data");
+            warn!("could not open Windows clipboard to write remote data");
             return false;
         }
-        let ok = (|| {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
+        // Empty only once so the file and bitmap share a single clipboard update.
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return false;
+        }
+        let mut ok = false;
+        for &(format, data) in formats {
             let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
             if hmem.is_null() {
-                return false;
+                continue;
             }
             let dst = GlobalLock(hmem) as *mut u8;
             if dst.is_null() {
                 GlobalFree(hmem);
-                return false;
+                continue;
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             GlobalUnlock(hmem);
             if SetClipboardData(format, hmem).is_null() {
                 GlobalFree(hmem);
-                return false;
+                warn!(format, "failed to publish Windows clipboard format");
+                continue;
             }
-            true
-        })();
+            ok = true;
+            // Offer a real CF_BITMAP as well for native Windows paste targets.
+            if format == ClipboardFormatId::CF_DIB.value() {
+                let bitmap = native_screenshot_bitmap(data);
+                if !bitmap.is_null()
+                    && SetClipboardData(ClipboardFormatId::CF_BITMAP.value(), bitmap).is_null()
+                {
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(bitmap);
+                }
+            }
+        }
         CloseClipboard();
         ok
     }
@@ -1037,6 +1322,171 @@ fn write_os_clipboard_raw(format: u32, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_screenshot_preserves_bgr_and_pads_each_row() {
+        let mut dib = vec![0u8; 56];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40..].copy_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]);
+        let id = ClipboardFormatId::CF_DIB;
+        let rgb = opaque_screenshot_dib(id, &dib).unwrap();
+        assert!(valid_screenshot_dib(id, &rgb));
+        assert_eq!(rgb[14], 24);
+        assert_eq!(
+            &rgb[40..],
+            &[255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0]
+        );
+        assert!(opaque_screenshot_dib(id, &dib[..55]).is_none());
+        assert!(opaque_screenshot_dib(id, &rgb).is_none());
+    }
+
+    #[test]
+    fn serves_only_the_advertised_local_bitmap() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(ClipboardSharedState::new());
+        let mut backend = DirectCliprdrBackend {
+            tx,
+            state: state.clone(),
+        };
+        let format = ClipboardFormatId::CF_DIB;
+        let mut dib = vec![0; 44];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40] = 255;
+        assert!(valid_screenshot_dib(format, &dib));
+        assert_eq!(state.cache_local_dib(dib.clone())[0].id(), format);
+        for _ in 0..2 {
+            backend.on_format_data_request(FormatDataRequest { format });
+            assert!(matches!(rx.try_recv(), Ok(ClipAction::FormatData(r)) if r.data() == dib));
+        }
+        state.local_dib.lock().unwrap().take();
+        backend.on_format_data_request(FormatDataRequest { format });
+        assert!(matches!(rx.try_recv(), Ok(ClipAction::FormatData(r)) if r.is_error()));
+    }
+
+    #[test]
+    fn requests_remote_screenshots_and_discards_superseded_responses() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(ClipboardSharedState::new());
+        let mut backend = DirectCliprdrBackend {
+            tx,
+            state: state.clone(),
+        };
+        let png = ClipboardFormatId::new(0xc123);
+        let formats = [
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ClipboardFormat::new(png).with_name(ClipboardFormatName::new("PNG")),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+        ];
+        for (i, format) in formats.iter().enumerate() {
+            backend.on_remote_copy(&formats[..=i]);
+            assert!(
+                matches!(rx.try_recv(), Ok(ClipAction::InitiatePaste(id)) if id == format.id())
+            );
+        }
+        backend.on_format_data_response(FormatDataResponse::new_error());
+        assert_eq!(
+            state.pending_paste.lock().unwrap().front(),
+            Some(&PendingPasteKind::Png)
+        );
+        for _ in 0..3 {
+            backend.on_format_data_response(FormatDataResponse::new_data(vec![0; 4]));
+        }
+        assert!(state.pending_paste.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn png_screenshot_becomes_padded_bottom_up_bgr() {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &[255, 0, 0, 0, 0, 255],
+                1,
+                2,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let dib = png_to_dib(&png).unwrap();
+        assert!(valid_screenshot_dib(ClipboardFormatId::CF_DIB, &dib));
+        assert_eq!(dib[14], 24);
+        assert_eq!(&dib[40..], &[255, 0, 0, 0, 0, 0, 255, 0]);
+        assert!(png_to_dib(&png[..8]).is_none());
+    }
+
+    #[test]
+    fn prefers_pixels_to_a_virtual_screenshot_file() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (factory, _) = NativeClipboardHost::new().attach_session(tx);
+        let mut backend = factory.build_cliprdr_backend();
+        let formats = [
+            file_group_descriptor_format(),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+        ];
+        backend.on_remote_copy(&formats);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClipAction::InitiatePaste(ClipboardFormatId::CF_DIB))
+        ));
+        backend.on_remote_copy(&formats[..1]);
+        assert!(
+            matches!(rx.try_recv(), Ok(ClipAction::InitiatePaste(id)) if id == formats[0].id())
+        );
+    }
+
+    #[test]
+    fn only_single_valid_png_drops_offer_a_bitmap() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rustrdp-{stamp}.PNG"));
+        let paths = std::slice::from_ref(&path);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        use image::ImageEncoder;
+        image::codecs::png::PngEncoder::new(&mut file)
+            .write_image(
+                &[255, 0, 0, 0, 0, 255],
+                2,
+                1,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        drop(file);
+        let dib = staged_png_dib(paths).unwrap();
+        assert_eq!(&dib[40..], &[0, 0, 255, 255, 0, 0, 0, 0]);
+        assert!(staged_png_dib(&[path.clone(), path.clone()]).is_none());
+        fs::write(&path, b"invalid PNG").unwrap();
+        assert!(staged_png_dib(paths).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn checks_dib_headers_and_padded_top_down_rows() {
+        let mut dib = vec![0u8; 132];
+        dib[..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 24;
+        let format = ClipboardFormatId::CF_DIBV5;
+        assert!(valid_screenshot_dib(format, &dib));
+        assert!(!valid_screenshot_dib(format, &dib[..131]));
+        dib[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(!valid_screenshot_dib(format, &dib));
+    }
 
     #[test]
     fn round_trips_utf16_nul_clipboard_text() {
